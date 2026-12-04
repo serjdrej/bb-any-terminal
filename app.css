@@ -6,10 +6,14 @@
   box-shadow: none !important;
 }
 
-/* Keep <Original />'s native syntax highlighting while hiding its duplicate header/Copy chrome. */
-.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)) {
-  display: none !important;
-}
-.any-terminal-code:has(pre) button {
+/*
+ * Keep <Original />'s native syntax highlighting and non-copy controls (e.g. expand/wrap),
+ * while hiding its duplicate header bar above <pre> and its duplicate Copy button.
+ */
+.any-terminal-code:has(pre) > :not(pre) > :first-child:not(pre):not(:has(pre)),
+.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)):has(button[aria-label*="copy" i]),
+.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)):has(button[title*="copy" i]),
+.any-terminal-code:has(pre) button[aria-label*="copy" i],
+.any-terminal-code:has(pre) button[title*="copy" i] {
   display: none !important;
 }

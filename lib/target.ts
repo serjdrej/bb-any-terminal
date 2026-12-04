@@ -2,25 +2,44 @@ import type { ShellTarget } from "./command.ts";
 
 export type HostOs = "windows" | "posix";
 
+const WINDOWS_EXTENDED_UNC = /^\\\\\?\\UNC\\/i;
+const WINDOWS_EXTENDED_DRIVE = /^\\\\\?\\([A-Za-z]:[\\/])/;
 const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
 const WINDOWS_UNC_PATH = /^\\\\/;
 const WINDOWS_USER_HOME = /^([A-Za-z]:[\\/]Users[\\/][^\\/]+)/i;
 
-/** Classifies a host filesystem path as Windows or POSIX, or null if indeterminate. */
+/** Strips Windows extended-length prefixes (`\\?\C:\...`, `\\?\UNC\...`) into canonical form. */
+export function normalizeHostPath(path: string): string {
+  const trimmed = path.trim();
+  if (WINDOWS_EXTENDED_UNC.test(trimmed)) {
+    return `\\\\${trimmed.replace(WINDOWS_EXTENDED_UNC, "")}`;
+  }
+  if (WINDOWS_EXTENDED_DRIVE.test(trimmed)) {
+    return trimmed.slice(4);
+  }
+  return trimmed;
+}
+
+/**
+ * Classifies a host filesystem path as Windows or POSIX, or null if indeterminate.
+ * Ambiguous `//server/share` paths return null so callers disambiguate via host roots.
+ */
 export function classifyHostPath(path: string | null | undefined): HostOs | null {
   if (typeof path !== "string") return null;
-  const trimmed = path.trim();
-  if (trimmed === "") return null;
-  if (WINDOWS_DRIVE_PATH.test(trimmed) || WINDOWS_UNC_PATH.test(trimmed)) return "windows";
-  if (trimmed.startsWith("/")) return "posix";
+  const normalized = normalizeHostPath(path);
+  if (normalized === "") return null;
+  if (WINDOWS_DRIVE_PATH.test(normalized) || WINDOWS_UNC_PATH.test(normalized)) return "windows";
+  if (normalized.startsWith("//")) return null;
+  if (normalized.startsWith("/")) return "posix";
   return null;
 }
 
-/** Extracts `C:\Users\<name>` from any known Windows path on that host, if present. */
+/** Extracts `C:\Users\<name>` (or `D:\Users\<name>`) from any known Windows path on that host. */
 export function extractWindowsUserHome(paths: readonly (string | null | undefined)[]): string | null {
   for (const path of paths) {
     if (typeof path !== "string") continue;
-    const match = WINDOWS_USER_HOME.exec(path.trim());
+    const normalized = normalizeHostPath(path);
+    const match = WINDOWS_USER_HOME.exec(normalized);
     if (match?.[1]) return match[1].replace(/\//g, "\\");
   }
   return null;
@@ -29,8 +48,14 @@ export function extractWindowsUserHome(paths: readonly (string | null | undefine
 /** Ordered list of standard PowerShell 7 (`pwsh.exe`) install locations on Windows. */
 export function windowsPwshCandidates(knownPaths: readonly (string | null | undefined)[] = []): string[] {
   const userHome = extractWindowsUserHome(knownPaths);
+  const homeDrive = userHome !== null ? userHome.slice(0, 2).toUpperCase() : null;
+  const extraDriveProgramFiles =
+    homeDrive !== null && homeDrive !== "C:"
+      ? [`${homeDrive}\\Program Files\\PowerShell\\7\\pwsh.exe`]
+      : [];
   const raw = [
     "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    ...extraDriveProgramFiles,
     "C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe",
     "C:\\Program Files (x86)\\PowerShell\\7\\pwsh.exe",
     ...(userHome !== null
@@ -88,34 +113,84 @@ export interface TargetResolutionSdk {
 }
 
 const hostTargetCache = new Map<string, ShellTarget>();
+const inFlightHostProbes = new Map<string, Promise<ShellTarget>>();
 
 export function clearShellTargetCache(): void {
   hostTargetCache.clear();
+  inFlightHostProbes.clear();
+}
+
+async function resolveWindowsShellForHost(
+  sdk: TargetResolutionSdk,
+  hostId: string,
+  knownPaths: readonly (string | null | undefined)[],
+  cache: Map<string, ShellTarget>,
+  inFlight: Map<string, Promise<ShellTarget>>,
+): Promise<ShellTarget> {
+  const cached = cache.get(hostId);
+  if (cached !== undefined) return cached;
+
+  const existing = inFlight.get(hostId);
+  if (existing !== undefined) return existing;
+
+  const promise = (async (): Promise<ShellTarget> => {
+    const candidates = windowsPwshCandidates(knownPaths);
+    try {
+      const res = await sdk.hosts.pathsExist({ hostId, paths: candidates });
+      const result: ShellTarget = { kind: "windows", shell: pickWindowsShell(candidates, res.existence) };
+      cache.set(hostId, result);
+      return result;
+    } catch {
+      // Transient transport failure: fall back for this launch without poisoning the host cache.
+      return { kind: "windows", shell: "powershell.exe" };
+    } finally {
+      inFlight.delete(hostId);
+    }
+  })();
+
+  inFlight.set(hostId, promise);
+  return promise;
 }
 
 /**
  * Resolves whether `threadId` runs on Windows or POSIX, and on Windows picks `pwsh.exe`
  * when installed in any standard location, falling back to `powershell.exe`.
- * Cached per hostId for the lifetime of the page.
+ * Deduplicates concurrent probes per `hostId` and never caches transport failures.
  */
 export async function resolveShellTarget(
   sdk: TargetResolutionSdk,
   threadId: string,
   cache: Map<string, ShellTarget> = hostTargetCache,
+  inFlight: Map<string, Promise<ShellTarget>> = inFlightHostProbes,
 ): Promise<ShellTarget> {
-  const knownPaths: (string | null | undefined)[] = [];
   let hostId: string | null = null;
   let os: HostOs | null = null;
+  let knownPaths: (string | null | undefined)[] = [];
+
+  const adoptHost = (nextHostId: string, nextPaths: (string | null | undefined)[]) => {
+    if (hostId !== nextHostId) {
+      hostId = nextHostId;
+      knownPaths = [...nextPaths];
+      os = null;
+    } else {
+      knownPaths.push(...nextPaths);
+    }
+    for (const p of nextPaths) {
+      const classified = classifyHostPath(p);
+      if (classified !== null) {
+        os = classified;
+        break;
+      }
+    }
+  };
 
   // 1. Primary path: thread storageLocation returns both hostId and host-native storageRootPath
   // (including `C:\Users\<user>` on Windows) in one request.
   try {
     const storage = await sdk.threads.storageLocation({ threadId });
-    hostId = storage.hostId;
-    const cached = cache.get(hostId);
+    const cached = cache.get(storage.hostId);
     if (cached !== undefined) return cached;
-    knownPaths.push(storage.storageRootPath);
-    os = classifyHostPath(storage.storageRootPath);
+    adoptHost(storage.hostId, [storage.storageRootPath]);
   } catch {
     // Fall through to thread + environment lookup.
   }
@@ -125,59 +200,45 @@ export async function resolveShellTarget(
     try {
       const info = await sdk.threads.get({ threadId });
       if ("environment" in info && info.environment !== null && info.environment !== undefined) {
-        if (hostId === null) hostId = info.environment.hostId;
-        knownPaths.push(info.environment.path);
-        if (os === null) os = classifyHostPath(info.environment.path);
+        const cached = cache.get(info.environment.hostId);
+        if (cached !== undefined) return cached;
+        adoptHost(info.environment.hostId, [info.environment.path]);
       } else {
         const environmentId = "thread" in info ? info.thread.environmentId : info.environmentId;
         if (environmentId !== null) {
           const env = await sdk.environments.get({ environmentId });
-          if (hostId === null) hostId = env.hostId;
-          knownPaths.push(env.path);
-          if (os === null) os = classifyHostPath(env.path);
+          const cached = cache.get(env.hostId);
+          if (cached !== undefined) return cached;
+          adoptHost(env.hostId, [env.path]);
         }
-      }
-      if (hostId !== null) {
-        const cached = cache.get(hostId);
-        if (cached !== undefined) return cached;
       }
     } catch {
       // Fall through to host directory roots if hostId is known.
     }
   }
 
-  // 3. Fallback: inspect host filesystem roots when paths are still indeterminate.
+  // 3. Fallback: inspect host filesystem roots when paths are still indeterminate (e.g. `//server/share`).
   if (os === null && hostId !== null) {
     try {
       const dir = await sdk.hosts.directory({ hostId });
-      knownPaths.push(dir.directory, ...dir.roots);
-      os =
-        classifyHostPath(dir.directory) ??
-        dir.roots.map((root) => classifyHostPath(root)).find((kind): kind is HostOs => kind !== null) ??
-        null;
+      adoptHost(hostId, [dir.directory, ...dir.roots]);
     } catch {
-      // Default to POSIX below.
+      // Handled below.
     }
   }
 
-  if (os !== "windows") {
+  if (os === "posix") {
     const result: ShellTarget = { kind: "posix" };
-    if (hostId !== null && os === "posix") cache.set(hostId, result);
+    if (hostId !== null) cache.set(hostId, result);
     return result;
   }
 
-  const candidates = windowsPwshCandidates(knownPaths);
-  let shell = "powershell.exe";
-  if (hostId !== null) {
-    try {
-      const res = await sdk.hosts.pathsExist({ hostId, paths: candidates });
-      shell = pickWindowsShell(candidates, res.existence);
-    } catch {
-      shell = "powershell.exe";
+  if (os === "windows") {
+    if (hostId === null) {
+      return { kind: "windows", shell: "powershell.exe" };
     }
+    return resolveWindowsShellForHost(sdk, hostId, knownPaths, cache, inFlight);
   }
 
-  const result: ShellTarget = { kind: "windows", shell };
-  if (hostId !== null) cache.set(hostId, result);
-  return result;
+  throw new Error("Could not determine the operating system of this thread's host.");
 }
