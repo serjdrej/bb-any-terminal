@@ -5,3 +5,11 @@
   border-radius: 0 !important;
   box-shadow: none !important;
 }
+
+/* Keep <Original />'s native syntax highlighting while hiding its duplicate header/Copy chrome. */
+.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)) {
+  display: none !important;
+}
+.any-terminal-code:has(pre) button {
+  display: none !important;
+}
