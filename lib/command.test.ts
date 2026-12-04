@@ -9,6 +9,7 @@ import {
   ConPtySanitizer,
   SHELL_LANGUAGES,
   buildWindowsBootstrap,
+  clipOutput,
   commandFromFence,
   decodeBase64,
   encodeBase64,
@@ -87,8 +88,11 @@ test("title and safe Unicode slicing never split surrogate pairs", () => {
   assert.equal(hasLoneSurrogate(sliceTailSafe("a😀b", 2)), false);
   assert.equal(sliceTailSafe("a😀b", 2), "b");
 
-  // Emoji right across the 20,000 UTF-16 boundary in resultMessage
+  // Emoji right across the 20,000 UTF-16 boundary in resultMessage / clipOutput
   const hugeWithEmoji = `${"a".repeat(100)}😀${"b".repeat(19_999)}`;
+  const clipped = clipOutput(hugeWithEmoji);
+  assert.equal(hasLoneSurrogate(clipped.text), false);
+  assert.ok(clipped.omittedChars > 0);
   const msg = resultMessage("echo emoji", 0, hugeWithEmoji);
   assert.equal(hasLoneSurrogate(msg), false);
 });
@@ -121,13 +125,14 @@ test("nonces are unique", () => {
   assert.notEqual(newNonce(), newNonce());
 });
 
-test("result message marks output as untrusted data and clips huge output", () => {
+test("result message marks output as untrusted data and preserves pre-clipped omitted counts", () => {
   const small = resultMessage("ls", 0, "a\nb\n\n");
   assert.match(small, /^\[any-terminal\]/);
   assert.match(small, /untrusted command output data/i);
   assert.match(small, /```sh\nls\n```\nExit code: 0\nOutput:\n```\na\nb\n```/);
   assert.match(resultMessage("Get-Date", 0, "ok", "powershell", "term_123"), /session term_123/);
   assert.match(resultMessage("yes", 0, "y".repeat(50_000)), /first 30000 chars omitted/);
+  assert.match(resultMessage("yes", 0, "y".repeat(20_000), "sh", "term_1", 30_000), /first 30000 chars omitted/);
   assert.match(resultMessage("true", 0, ""), /\(no output\)/);
 });
 
@@ -142,16 +147,17 @@ test("base64 roundtrip keeps UTF-8 and UTF-16LE", () => {
   assert.equal(encodeUtf16LeBase64(text), Buffer.from(text, "utf16le").toString("base64"));
 });
 
-test("ConPtySanitizer protects alternate-screen TUI and handles split poll chunks", () => {
+test("ConPtySanitizer protects alternate-screen TUI, normalizes repaint right after ?1049l, and handles split chunks", () => {
   // 1. Multi-row ConPTY resize padding in normal screen collapses to ED0 (\x1b[J)
   const realBlankLine = "C:\\work\\app\x1b[K\r\n\x1b[K\r\nPS C:\\work\\app>\x1b[K";
   const padding = "\r\n\x1b[K".repeat(40);
   const input = `\x1b[?25l\x1b[H${realBlankLine}${padding}\x1b[8;18H\x1b[?25h`;
   assert.equal(sanitizeConPtyRepaint(input), `\x1b[?25l\x1b[H${realBlankLine}\x1b[J\x1b[8;18H\x1b[?25h`);
 
-  // 2. Alternate screen TUI output (e.g. blank rows + cursor move + STATUS) passes through untouched
-  const tui = "\x1b[?1049h\x1b[2J\x1b[1;1HTOP\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[5;1HSTATUS\x1b[?1049l";
-  assert.equal(sanitizeConPtyRepaint(tui), tui);
+  // 2. Alternate screen TUI output passes through untouched AND normal-screen repaint right after ?1049l collapses
+  const tuiBody = "\x1b[?1049h\x1b[2J\x1b[1;1HTOP\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[5;1HSTATUS\x1b[?1049l";
+  const postExitRepaint = `${"\r\n\x1b[K".repeat(20)}\x1b[2;8H`;
+  assert.equal(sanitizeConPtyRepaint(tuiBody + postExitRepaint), `${tuiBody}\x1b[J\x1b[2;8H`);
 
   // 3. Split across two poll chunks right inside the ConPTY resize padding / CUP boundary
   const s = new ConPtySanitizer();
@@ -191,7 +197,7 @@ test("wrapperArgv returns POSIX launcher by default and PowerShell EncodedComman
   assert.match(decoded, /bb-any-terminal;n1;start/);
   assert.match(decoded, /bb-any-terminal;n1;exit;/);
   assert.match(decoded, /bb-any-terminal;n1;aborted/);
-  assert.match(decoded, /;prompt/);
+  assert.match(decoded, /Function:\\prompt/);
 
   assert.throws(() => buildWindowsBootstrap("echo hi", "bad;nonce"), /Invalid nonce/);
   assert.throws(
@@ -226,11 +232,21 @@ for (const shell of ["/bin/zsh", "/bin/bash", "/bin/sh"]) {
       { case: "env_isolation", code: 0, leaked: false, no_leak: true },
       "child processes do not inherit INLINE_TERMINAL_* or nonce",
     );
+    assert.deepEqual(
+      cases.set_u,
+      { case: "set_u", code: 0, ok: true, alive: true, unbound: false },
+      "set -eu succeeds without unbound variable errors and keeps shell alive",
+    );
+    assert.deepEqual(
+      cases.cmd_trap_kept,
+      { case: "cmd_trap_kept", code: 0, fired: true },
+      "EXIT trap installed by user command is preserved after __it_finish",
+    );
     if (!shell.endsWith("/sh")) {
       assert.deepEqual(
         cases.trap_restore,
-        { case: "trap_restore", code: 0, restored: true },
-        "user EXIT trap from rc file is restored after wrapper finishes",
+        { case: "trap_restore", code: 0, restored: true, syntax_error: false },
+        "multiline USR1 trap + user EXIT trap from rc file restore cleanly without eval errors",
       );
     }
     assert.deepEqual(
@@ -284,29 +300,36 @@ for (const shell of ["pwsh.exe", "powershell.exe"]) {
     assert.match(body, /HELLO_OUT/);
     assert.match(body, /Name/);
 
-    // 2. Native non-zero exit code (positive and negative)
-    const native42 = runWindowsBootstrap(shell, "cmd /c exit 42", nonce);
-    assert.deepEqual(
-      extractOscSignals(native42.stdout, nonce).map((e) => e.signal),
-      [{ kind: "start" }, { kind: "exit", code: 42 }],
-    );
-
-    const nativeNeg = runWindowsBootstrap(shell, "cmd /c exit -1", nonce);
-    assert.deepEqual(
-      extractOscSignals(nativeNeg.stdout, nonce).map((e) => e.signal),
-      [{ kind: "start" }, { kind: "exit", code: -1 }],
-    );
-
-    // 3. Stale $LASTEXITCODE must not bleed into throw, cmdlet error, Ignore error, or early return (#3)
+    // 2. Native non-zero exit code (positive, negative) and 2>&1 multi-line stderr on PS 5.1 & 7
     for (const [label, cmd, expectedCode] of [
+      ["native 42", "cmd /c exit 42", 42],
+      ["native -1", "cmd /c exit -1", -1],
+      ["2>&1 multiline stderr exit 0", 'cmd /c "(echo w1>&2) & (echo w2>&2) & exit /b 0" 2>&1', 0],
+      ["2>&1 multiline stderr exit 42", 'cmd /c "(echo w1>&2) & (echo w2>&2) & exit /b 42" 2>&1', 42],
       ["cmd7 then throw", "cmd /c exit 7; throw 'review'", 1],
       ["cmd7 then cmdlet error", "cmd /c exit 7; Get-Item C:\\definitely-missing-any-terminal-xyz-999", 1],
       ["cmd7 then Ignore error", "cmd /c exit 7; Get-Item C:\\definitely-missing-any-terminal-xyz-999 -ErrorAction Ignore", 1],
+      [
+        "cmd7 then if/else Ignore with dead native branch",
+        "cmd /c exit 7; if ($true) { Get-Item C:\\definitely-missing-any-terminal-xyz-999 -ErrorAction Ignore } else { cmd /c exit 99 }",
+        1,
+      ],
+      [
+        "if SilentlyContinue then Write-Output ('ok') on PS 5.1",
+        'if ($true) { Get-Item C:\\definitely-missing-any-terminal-xyz-999 -ErrorAction SilentlyContinue; Write-Output ("ok") }',
+        0,
+      ],
       ["cmdlet error then cmd7", "Get-Item C:\\definitely-missing-any-terminal-xyz-999; cmd /c exit 7", 7],
       ["paren error (PS 5.1 & 7)", "(Get-Item C:\\definitely-missing-any-terminal-xyz-999)", 1],
       ["subexpr error (PS 5.1 & 7)", "$(Get-Item C:\\definitely-missing-any-terminal-xyz-999)", 1],
       ["arrayexpr error (PS 5.1 & 7)", "@(Get-Item C:\\definitely-missing-any-terminal-xyz-999)", 1],
       ["return with error", "return (Get-Item C:\\definitely-missing-any-terminal-xyz-999)", 1],
+      ["begin/end ok", 'begin { Write-Output "B" } end { Write-Output "E" }', 0],
+      ["begin/end native 9", 'begin { Write-Output "B" } end { cmd /c exit 9 }', 9],
+      ["begin cmd7 then end ok", 'begin { cmd /c exit 7 } end { Write-Output "E" }', 0],
+      ["begin/end cmdlet err", 'begin { Write-Output "B" } end { Get-Item C:\\definitely-missing-any-terminal-xyz-999 }', 1],
+      ["process block", 'process { Write-Output "P" }', 0],
+      ["param block", 'param($x = 7); Write-Output "PARAM=$x"', 0],
       ["syntax error", "if (", 1],
     ] as const) {
       const r = runWindowsBootstrap(shell, cmd, nonce);
@@ -315,6 +338,29 @@ for (const shell of ["pwsh.exe", "powershell.exe"]) {
         [{ kind: "start" }, { kind: "exit", code: expectedCode }],
         `${shell}: ${label}`,
       );
+    }
+
+    // using namespace survives per-statement AST execution (#1)
+    const usingRun = runWindowsBootstrap(
+      shell,
+      "using namespace System.Collections.Generic\n$l = [List[int]]::new()\n$l.Add(42)\nWrite-Output \"LIST=$($l[0])\"",
+      nonce,
+    );
+    assert.deepEqual(
+      extractOscSignals(usingRun.stdout, nonce).map((e) => e.signal),
+      [{ kind: "start" }, { kind: "exit", code: 0 }],
+    );
+    assert.match(usingRun.stdout, /LIST=42/);
+
+    // Top-level continue and break abort remaining statements and do not leak stale $LASTEXITCODE (#2)
+    for (const kw of ["continue", "break"]) {
+      const ctrl = runWindowsBootstrap(shell, `cmd /c exit 7; ${kw}; Write-Output AFTER_CTRL`, nonce);
+      assert.deepEqual(
+        extractOscSignals(ctrl.stdout, nonce).map((e) => e.signal),
+        [{ kind: "start" }, { kind: "exit", code: 0 }],
+        `${shell}: top-level ${kw}`,
+      );
+      assert.doesNotMatch(ctrl.stdout.replace("Write-Output AFTER_CTRL", ""), /AFTER_CTRL/);
     }
 
     // Early return after native failure returns 0, prints value, and skips subsequent statements
@@ -374,9 +420,9 @@ for (const shell of ["pwsh.exe", "powershell.exe"]) {
     assert.match(tricky.stdout, /ok 'single' "double"/);
   });
 
-  test(`Windows ConPTY interactive -NoExit (exit N and Ctrl-C) under ${shell}`, { skip: !hasExecutable(shell) }, () => {
-    const runConPty = (cmd: string, nonce: string, extraArgs: string[]) => {
-      const encoded = encodeUtf16LeBase64(buildWindowsBootstrap(cmd, nonce));
+  test(`Windows ConPTY interactive -NoExit (exit N, Ctrl-C, and custom prompt preservation) under ${shell}`, { skip: !hasExecutable(shell) }, () => {
+    const runConPty = (script: string, extraArgs: string[]) => {
+      const encoded = encodeUtf16LeBase64(script);
       const proc = spawnSync(
         shell,
         [
@@ -399,7 +445,10 @@ for (const shell of ["pwsh.exe", "powershell.exe"]) {
     };
 
     // A. `Get-Item . | Select-Object Name; exit 4` prints table, emits start + aborted (NO prompt), exits 4
-    const exitRes = runConPty("Get-Item . | Select-Object Name; exit 4", "conptyexit", ["-TimeoutMs", "8000"]);
+    const exitRes = runConPty(buildWindowsBootstrap("Get-Item . | Select-Object Name; exit 4", "conptyexit"), [
+      "-TimeoutMs",
+      "8000",
+    ]);
     assert.equal(exitRes.exited, true);
     assert.equal(exitRes.exitCode, 4);
     assert.deepEqual(
@@ -408,12 +457,16 @@ for (const shell of ["pwsh.exe", "powershell.exe"]) {
     );
     assert.match(exitRes.output, /Name/);
 
-    // B. Ctrl-C during `Start-Sleep 10; Write-Output SHOULD_NOT_RUN` emits start -> aborted -> prompt and stays interactive
-    const ctrlcRes = runConPty("Start-Sleep 10; Write-Output SHOULD_NOT_RUN", "conptyctrlc", [
+    // B. Ctrl-C restores custom `Function:\prompt` cleanly with zero wrapper leak and stays interactive (#3)
+    const customPromptBootstrap = [
+      'function global:prompt { "STARSHIP_CUSTOM> " }',
+      buildWindowsBootstrap("Start-Sleep 10; Write-Output SHOULD_NOT_RUN", "conptyctrlc"),
+    ].join("\n");
+    const ctrlcRes = runConPty(customPromptBootstrap, [
       "-InterruptAfterMs",
       "1000",
       "-TypedAfterPrompt",
-      "Write-Output ALIVE_OK\r\nexit 0\r\n",
+      'Write-Output ("PROMPT_OK=" + ((Get-Item Function:\\prompt).ScriptBlock.ToString() -match "STARSHIP_CUSTOM") + ";LEAK=" + ((Get-Item Function:\\prompt).ScriptBlock.ToString() -match "__at_prompt"))\r\nexit 0\r\n',
       "-TimeoutMs",
       "12000",
     ]);
@@ -423,7 +476,8 @@ for (const shell of ["pwsh.exe", "powershell.exe"]) {
       extractOscSignals(ctrlcRes.output, "conptyctrlc").map((e) => e.signal),
       [{ kind: "start" }, { kind: "aborted" }, { kind: "prompt" }],
     );
-    assert.match(ctrlcRes.output, /ALIVE_OK/);
+    assert.match(ctrlcRes.output, /STARSHIP_CUSTOM>/);
+    assert.match(ctrlcRes.output, /PROMPT_OK=True;LEAK=False/);
     assert.doesNotMatch(ctrlcRes.output.replace("Write-Output SHOULD_NOT_RUN", ""), /SHOULD_NOT_RUN/);
   });
 }

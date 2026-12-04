@@ -16,11 +16,11 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { SHELL_LANGUAGES, commandFromFence } from "@/lib/command";
 import {
-  LaunchGuard,
   MAX_ROWS,
   MIN_ROWS,
   attachTerminalSession,
   defaultDeliveryCoordinator,
+  defaultLaunchGuard,
   defaultRunStore,
   errorText,
   launchTerminalSession,
@@ -124,19 +124,23 @@ function useInlineTerminal(
 ) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const handleRef = useRef<AttachedSessionHandle | null>(null);
-  const launchGuardRef = useRef(new LaunchGuard());
   const mountedRef = useRef(true);
 
+  const lockKey = fenceKey !== null ? `${pluginId}:${fenceKey}` : `${pluginId}:${threadId}:anon`;
   const [boundKey, setBoundKey] = useState(fenceKey);
   const [terminalId, setTerminalId] = useState<string | null>(() => defaultRunStore.getSession(pluginId, fenceKey));
-  const [state, setState] = useState<RunState>(terminalId === null ? "idle" : "starting");
-  const [busy, setBusy] = useState(false);
+  const [state, setState] = useState<RunState>(
+    terminalId !== null ? "starting" : defaultLaunchGuard.isLocked(lockKey) ? "starting" : "idle",
+  );
+  const [busy, setBusy] = useState(() => defaultLaunchGuard.isLocked(lockKey));
   const [error, setError] = useState<string | null>(null);
   const [canRetrySend, setCanRetrySend] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const terminalIdRef = useRef(terminalId);
   terminalIdRef.current = terminalId;
+  const fenceKeyRef = useRef(fenceKey);
+  fenceKeyRef.current = fenceKey;
   const autoSendRef = useRef(autoSend);
   autoSendRef.current = autoSend;
 
@@ -149,13 +153,32 @@ function useInlineTerminal(
 
   if (boundKey !== fenceKey) {
     const stored = defaultRunStore.getSession(pluginId, fenceKey);
+    const launching = defaultLaunchGuard.isLocked(lockKey);
     setBoundKey(fenceKey);
     setTerminalId(stored);
-    setState(stored === null ? "idle" : "starting");
+    setState(stored !== null || launching ? "starting" : "idle");
+    setBusy(launching);
     setError(null);
     setCanRetrySend(false);
     setNotice(null);
   }
+
+  // Subscribe to RunStore updates for this fenceKey so a remounted card attaches immediately
+  // when an in-flight launch from a previous mount finishes.
+  useEffect(() => {
+    if (fenceKey === null) return;
+    const syncStoredSession = () => {
+      const latest = defaultRunStore.getSession(pluginId, fenceKey);
+      if (latest !== terminalIdRef.current) {
+        terminalIdRef.current = latest;
+        setTerminalId(latest);
+        setState(latest === null ? (defaultLaunchGuard.isLocked(lockKey) ? "starting" : "idle") : "starting");
+        setBusy(defaultLaunchGuard.isLocked(lockKey));
+      }
+    };
+    syncStoredSession();
+    return defaultRunStore.subscribeSession(pluginId, fenceKey, syncStoredSession);
+  }, [pluginId, fenceKey, lockKey]);
 
   useEffect(() => {
     if (autoSend !== undefined) {
@@ -216,7 +239,22 @@ function useInlineTerminal(
     observer.observe(host);
     pushSize();
 
+    // Live theme sync when the user switches BB Light/Dark mode while the terminal is open.
+    const syncTheme = () => {
+      term.options.theme = themeFrom(host);
+    };
+    const themeObserver = new MutationObserver(syncTheme);
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "style", "data-theme", "data-mode"],
+    });
+    const media =
+      typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    media?.addEventListener?.("change", syncTheme);
+
     return () => {
+      themeObserver.disconnect();
+      media?.removeEventListener?.("change", syncTheme);
       observer.disconnect();
       handle.dispose();
       if (handleRef.current === handle) handleRef.current = null;
@@ -226,7 +264,9 @@ function useInlineTerminal(
 
   const startOrRestart = useCallback(
     async (command: string) => {
-      const result = await launchGuardRef.current.runExclusive(async () => {
+      const launchFenceKey = fenceKey;
+      const launchLockKey = lockKey;
+      const result = await defaultLaunchGuard.runExclusive(async () => {
         setBusy(true);
         setError(null);
         setCanRetrySend(false);
@@ -243,28 +283,30 @@ function useInlineTerminal(
             store: defaultRunStore,
             pluginId,
             threadId,
-            fenceKey,
+            fenceKey: launchFenceKey,
             command,
             initialCols: estimateCols(cardRef.current),
             previousTerminalId,
           });
-          if (mountedRef.current) {
+          if (mountedRef.current && fenceKeyRef.current === launchFenceKey) {
             setTerminalId(launched.terminalId);
             terminalIdRef.current = launched.terminalId;
           }
         } catch (cause) {
-          if (mountedRef.current) {
+          if (mountedRef.current && fenceKeyRef.current === launchFenceKey) {
             setState("error");
             setError(errorText(cause));
             setCanRetrySend(false);
           }
         } finally {
-          if (mountedRef.current) setBusy(false);
+          if (mountedRef.current && fenceKeyRef.current === launchFenceKey) {
+            setBusy(false);
+          }
         }
-      });
+      }, launchLockKey);
       return result.executed;
     },
-    [sdk, pluginId, threadId, fenceKey, cardRef],
+    [sdk, pluginId, threadId, fenceKey, lockKey, cardRef],
   );
 
   const markHandedOffToPanel = useCallback((expectedTerminalId: string) => {

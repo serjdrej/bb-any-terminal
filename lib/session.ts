@@ -1,6 +1,7 @@
 import {
   ConPtySanitizer,
   EXIT_OSC,
+  clipOutput,
   decodeBase64,
   encodeBase64,
   hashText,
@@ -18,6 +19,7 @@ export type RunState = "idle" | "starting" | "running" | "exited" | "error";
 export interface PendingResult {
   exitCode: number;
   output: string;
+  omittedChars?: number;
 }
 
 export interface RunRecord {
@@ -27,8 +29,6 @@ export interface RunRecord {
   language: string;
   reported: boolean;
   initialCols?: number;
-  lastSeq?: number;
-  started?: boolean;
   pending?: PendingResult;
   deliveryUncertain?: boolean;
 }
@@ -162,11 +162,12 @@ function defaultBackingStorage(): StorageLike | null {
 }
 
 /**
- * Per-tab store backed by `sessionStorage` with an in-memory fallback map so storage
- * quota/security errors never orphan a freshly created terminal session or pending result.
+ * Per-tab store backed by `sessionStorage` with an in-memory fallback map and session
+ * subscriptions so storage errors or quick unmount/remounts never orphan a created terminal.
  */
 export class RunStore {
   private readonly memory = new Map<string, string>();
+  private readonly listeners = new Map<string, Set<() => void>>();
   private readonly backing: StorageLike | null;
 
   constructor(backing: StorageLike | null = defaultBackingStorage()) {
@@ -202,14 +203,37 @@ export class RunStore {
     }
   }
 
+  private notifySession(key: string): void {
+    const subs = this.listeners.get(key);
+    if (subs === undefined) return;
+    for (const listener of Array.from(subs)) listener();
+  }
+
+  subscribeSession(pluginId: string, fenceKey: string | null, listener: () => void): () => void {
+    if (fenceKey === null) return () => {};
+    const key = sessionStorageKey(pluginId, fenceKey);
+    let subs = this.listeners.get(key);
+    if (subs === undefined) {
+      subs = new Set();
+      this.listeners.set(key, subs);
+    }
+    subs.add(listener);
+    return () => {
+      subs.delete(listener);
+      if (subs.size === 0) this.listeners.delete(key);
+    };
+  }
+
   getSession(pluginId: string, fenceKey: string | null): string | null {
     return fenceKey === null ? null : this.getItem(sessionStorageKey(pluginId, fenceKey));
   }
 
   setSession(pluginId: string, fenceKey: string | null, terminalId: string | null): void {
     if (fenceKey === null) return;
-    if (terminalId === null) this.removeItem(sessionStorageKey(pluginId, fenceKey));
-    else this.setItem(sessionStorageKey(pluginId, fenceKey), terminalId);
+    const key = sessionStorageKey(pluginId, fenceKey);
+    if (terminalId === null) this.removeItem(key);
+    else this.setItem(key, terminalId);
+    this.notifySession(key);
   }
 
   readRun(pluginId: string, threadId: string, terminalId: string): RunRecord | null {
@@ -223,7 +247,13 @@ export class RunStore {
         value.pending !== null &&
         typeof value.pending.exitCode === "number" &&
         typeof value.pending.output === "string"
-          ? { exitCode: value.pending.exitCode, output: value.pending.output }
+          ? {
+              exitCode: value.pending.exitCode,
+              output: value.pending.output,
+              ...(typeof value.pending.omittedChars === "number" && value.pending.omittedChars > 0
+                ? { omittedChars: value.pending.omittedChars }
+                : {}),
+            }
           : undefined;
       return {
         threadId: typeof value.threadId === "string" ? value.threadId : threadId,
@@ -234,10 +264,6 @@ export class RunStore {
         ...(typeof value.initialCols === "number" && Number.isFinite(value.initialCols)
           ? { initialCols: value.initialCols }
           : {}),
-        ...(typeof value.lastSeq === "number" && Number.isFinite(value.lastSeq)
-          ? { lastSeq: value.lastSeq }
-          : {}),
-        ...(value.started === true ? { started: true } : {}),
         ...(pending !== undefined ? { pending } : {}),
         ...(value.deliveryUncertain === true ? { deliveryUncertain: true } : {}),
       };
@@ -297,7 +323,7 @@ export function isUncertainDeliveryError(cause: unknown): boolean {
  * Coordinates delivery of finished run results to `sdk.threads.send`:
  * - Marks `reported: true` ONLY after `sdk.threads.send` resolves.
  * - Deduplicates concurrent attempts by `(pluginId, threadId, terminalId)`.
- * - Retains `pending` on failure so reattach or explicit retry can complete delivery.
+ * - Retains bounded `pending` on failure so reattach or explicit retry can complete delivery.
  */
 export class DeliveryCoordinator {
   private readonly inFlight = new Map<string, Promise<DeliveryOutcome>>();
@@ -335,7 +361,14 @@ export class DeliveryCoordinator {
           input: [
             {
               type: "text",
-              text: resultMessage(run.command, pending.exitCode, pending.output, run.language, terminalId),
+              text: resultMessage(
+                run.command,
+                pending.exitCode,
+                pending.output,
+                run.language,
+                terminalId,
+                pending.omittedChars ?? 0,
+              ),
               mentions: [],
               visibility: "agent-only",
             },
@@ -372,26 +405,31 @@ export const defaultDeliveryCoordinator = new DeliveryCoordinator();
 
 /**
  * Synchronous launch guard wrapping `close` -> `resolveShellTarget` -> `terminals.create`
- * so double-clicks cannot spawn duplicate terminals or orphan sessions.
+ * so double-clicks (or quick unmount/remounts for the same fenceKey) cannot spawn duplicates.
  */
 export class LaunchGuard {
-  private locked = false;
+  private readonly lockedKeys = new Set<string>();
 
-  get isLocked(): boolean {
-    return this.locked;
+  isLocked(key = "__default__"): boolean {
+    return this.lockedKeys.has(key);
   }
 
-  async runExclusive<T>(fn: () => Promise<T>): Promise<{ executed: true; value: T } | { executed: false }> {
-    if (this.locked) return { executed: false };
-    this.locked = true;
+  async runExclusive<T>(
+    fn: () => Promise<T>,
+    key = "__default__",
+  ): Promise<{ executed: true; value: T } | { executed: false }> {
+    if (this.lockedKeys.has(key)) return { executed: false };
+    this.lockedKeys.add(key);
     try {
       const value = await fn();
       return { executed: true, value };
     } finally {
-      this.locked = false;
+      this.lockedKeys.delete(key);
     }
   }
 }
+
+export const defaultLaunchGuard = new LaunchGuard();
 
 export interface LaunchTerminalParams {
   sdk: TerminalSessionSdk;
@@ -575,8 +613,13 @@ export function attachTerminalSession(options: AttachSessionOptions): AttachedSe
       });
       return;
     }
+    const clipped = clipOutput(output);
     store.updateRun(pluginId, threadId, terminalId, {
-      pending: { exitCode, output },
+      pending: {
+        exitCode,
+        output: clipped.text,
+        ...(clipped.omittedChars > 0 ? { omittedChars: clipped.omittedChars } : {}),
+      },
       deliveryUncertain: false,
     });
     if (autoSend === true) {
@@ -590,7 +633,6 @@ export function attachTerminalSession(options: AttachSessionOptions): AttachedSe
     if (run === null || signal === null) return false;
     if (signal.kind === "start") {
       started = true;
-      store.updateRun(pluginId, threadId, terminalId, { started: true });
       outputStart?.dispose();
       outputStart = term.registerMarker(0);
       return true;
@@ -695,7 +737,7 @@ export function attachTerminalSession(options: AttachSessionOptions): AttachedSe
             batch += decoder.decode(decodeBase64(chunk.dataBase64), { stream: true });
           }
           if (batch !== "") {
-            const cleaned = sanitizer.push(batch, term.buffer.active.type === "alternate");
+            const cleaned = sanitizer.push(batch);
             if (cleaned !== "") term.write(cleaned);
           } else if (sanitizer.hasPending()) {
             const flushed = sanitizer.flush();
@@ -705,16 +747,12 @@ export function attachTerminalSession(options: AttachSessionOptions): AttachedSe
           for (const chunk of out.chunks) term.write(decodeBase64(chunk.dataBase64));
         }
 
-        const seqChanged = sinceSeq !== out.nextSeq;
         sinceSeq = out.nextSeq;
-        if (seqChanged && (isInitialPoll || out.chunks.length > 0)) {
-          store.updateRun(pluginId, threadId, terminalId, { lastSeq: out.nextSeq });
-        }
 
         if (out.status === "exited" || out.status === "disconnected") {
           if (decoder !== null && sanitizer !== null) {
             const tail = decoder.decode();
-            const part = tail !== "" ? sanitizer.push(tail, term.buffer.active.type === "alternate") : "";
+            const part = tail !== "" ? sanitizer.push(tail) : "";
             const rem = sanitizer.flush();
             if (part + rem !== "") term.write(part + rem);
           }

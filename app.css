@@ -9,10 +9,11 @@
 /*
  * Keep <Original />'s native syntax highlighting and non-copy controls (e.g. expand/wrap),
  * while hiding its duplicate header bar above <pre> and its duplicate Copy button.
+ * Container rules only hide a bar when it contains no non-Copy buttons.
  */
-.any-terminal-code:has(pre) > :not(pre) > :first-child:not(pre):not(:has(pre)),
-.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)):has(button[aria-label*="copy" i]),
-.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)):has(button[title*="copy" i]),
+.any-terminal-code:has(pre) > :not(pre) > :first-child:not(pre):not(:has(pre)):not(:has(button:not([aria-label*="copy" i]):not([title*="copy" i]))),
+.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)):has(button[aria-label*="copy" i]):not(:has(button:not([aria-label*="copy" i]):not([title*="copy" i]))),
+.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)):has(button[title*="copy" i]):not(:has(button:not([aria-label*="copy" i]):not([title*="copy" i]))),
 .any-terminal-code:has(pre) button[aria-label*="copy" i],
 .any-terminal-code:has(pre) button[title*="copy" i] {
   display: none !important;

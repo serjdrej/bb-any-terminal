@@ -308,3 +308,43 @@ test("resolveShellTarget pairs hostId and path when environment host differs and
     /Could not determine the operating system/,
   );
 });
+
+test("#5 resolveShellTarget queries hosts.directory when storageLocation fails and env path is outside Users", async () => {
+  let directoryCalls = 0;
+  const probedPaths: string[] = [];
+  const sdk: TargetResolutionSdk = {
+    threads: {
+      async get() {
+        return { environmentId: "env_win_root" };
+      },
+      async storageLocation() {
+        throw new Error("transient storageLocation outage");
+      },
+    },
+    environments: {
+      async get() {
+        return { hostId: "host_scoop", path: "C:\\work\\app" };
+      },
+    },
+    hosts: {
+      async directory() {
+        directoryCalls += 1;
+        return { directory: "C:\\Users\\Alice", roots: ["C:\\"] };
+      },
+      async pathsExist({ paths }) {
+        probedPaths.push(...paths);
+        return {
+          existence: {
+            "C:\\Users\\Alice\\scoop\\shims\\pwsh.exe": true,
+          },
+        };
+      },
+    },
+  };
+  const cache = new Map<string, ShellTarget>();
+  const inFlight = new Map<string, Promise<ShellTarget>>();
+  const target = await resolveShellTarget(sdk, "thr_scoop", cache, inFlight);
+  assert.equal(directoryCalls, 1);
+  assert.ok(probedPaths.includes("C:\\Users\\Alice\\scoop\\shims\\pwsh.exe"));
+  assert.deepEqual(target, { kind: "windows", shell: "C:\\Users\\Alice\\scoop\\shims\\pwsh.exe" });
+});

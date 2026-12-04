@@ -97,18 +97,44 @@ print(json.dumps({
     "no_leak": printed(text, "NO_LEAK"),
 }))
 
+# #4a: `set -eu` must not fail on unbound ZSH_VERSION/BASH_VERSION/__it_done and must keep shell alive
+code, text = run(launcher, shell, "set -eu; echo SET_U_OK", "echo ALIVE_SETU\nexit\n")
+print(json.dumps({
+    "case": "set_u",
+    "code": code,
+    "ok": printed(text, "SET_U_OK"),
+    "alive": printed(text, "ALIVE_SETU"),
+    "unbound": "unbound variable" in text.lower() or "parameter not set" in text.lower(),
+}))
+
+# #4c: User command setting its own EXIT trap must not be clobbered by __it_finish
+code, text = run(launcher, shell, "trap 'echo CMD_EXIT_TRAP' EXIT; echo TRAP_CMD_BODY", "exit\n")
+print(json.dumps({
+    "case": "cmd_trap_kept",
+    "code": code,
+    "fired": printed(text, "CMD_EXIT_TRAP"),
+}))
+
 if not is_sh:
+    # #4b: Multiline USR1 trap containing `return 0` + user EXIT trap in rc must restore cleanly without eval error
+    rc_traps = (
+        "trap 'if true; then\n"
+        "  return 0\n"
+        "fi' USR1\n"
+        "trap 'echo USER_EXIT_TRAP' EXIT\n"
+    )
     code, text = run(
         launcher,
         shell,
         "echo TRAP_BODY",
         "exit\n",
-        rc_extra="trap 'echo USER_EXIT_TRAP' EXIT\n",
+        rc_extra=rc_traps,
     )
     print(json.dumps({
         "case": "trap_restore",
         "code": code,
         "restored": printed(text, "USER_EXIT_TRAP"),
+        "syntax_error": ("unexpected eof" in text.lower()) or ("syntax error" in text.lower()),
     }))
 
 code, text = run(launcher, shell, "sleep 5; echo NEXT", "echo ALIVE\nexit\n", interrupt_after=1.5)

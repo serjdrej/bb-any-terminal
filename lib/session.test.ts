@@ -831,7 +831,6 @@ test("#13 transient output poll error retries with backoff and truncated replay 
   assert.equal(errors.length, 0);
   assert.ok(states.includes("running"));
   assert.ok(notices.some((n) => n !== null && /truncated/i.test(n)));
-  assert.equal(store.readRun("any-terminal", "thr_1", "term_flaky")?.lastSeq, 12);
 });
 
 test("#15 makeFenceKey is stable, order-independent, and distinguishes turn/message/language/index/command", () => {
@@ -861,4 +860,190 @@ test("#15 makeFenceKey is stable, order-independent, and distinguishes turn/mess
   });
   assert.equal(a1, a2);
   assert.notEqual(a1, b);
+});
+
+test("#6 attachTerminalSession normalizes ConPTY repaint immediately following ?1049l in the same chunk", async () => {
+  const store = new RunStore(new FakeStorage());
+  store.writeRun("any-terminal", "thr_1", "term_tui", {
+    threadId: "thr_1",
+    command: "vim",
+    nonce: "ntui",
+    language: "powershell",
+    reported: true,
+  });
+
+  const tuiChunk = `\x1b[?1049hTOP\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[5;1HSTATUS\x1b[?1049l${"\r\n\x1b[K".repeat(12)}\x1b[2;8H`;
+  let poll = 0;
+  const sdk = makeMockSdk({
+    async output(): Promise<TerminalOutputLike> {
+      poll += 1;
+      if (poll === 1) {
+        return { chunks: [makeChunk(tuiChunk, 1)], exitCode: null, nextSeq: 2, status: "running", truncated: false };
+      }
+      return { chunks: [], exitCode: null, nextSeq: 2, status: "running", truncated: false };
+    },
+  });
+
+  const term = new FakeTerminal();
+  const h = attachTerminalSession({
+    sdk,
+    store,
+    pluginId: "any-terminal",
+    threadId: "thr_1",
+    terminalId: "term_tui",
+    term,
+    getAutoSend: () => false,
+    onState: () => {},
+    onError: () => {},
+    pollFastMs: 20,
+  });
+  try {
+    await sleep(60);
+    const written = term.rawWrites.join("");
+    assert.ok(written.includes("\x1b[?1049hTOP\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[5;1HSTATUS\x1b[?1049l"));
+    assert.ok(written.includes("\x1b[?1049l\x1b[J\x1b[2;8H"));
+  } finally {
+    h.dispose();
+  }
+});
+
+test("#7 RunStore session subscriptions notify remounted cards and keyed LaunchGuard blocks duplicate launches", async () => {
+  const store = new RunStore(new FakeStorage());
+  const guard = new LaunchGuard();
+  let notified = 0;
+  const unsub = store.subscribeSession("any-terminal", "fk_1", () => {
+    notified += 1;
+  });
+
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const sdk = makeMockSdk({
+    async create() {
+      await gate;
+      return { id: "term_sub_1" };
+    },
+  });
+
+  const p1 = guard.runExclusive(
+    () =>
+      launchTerminalSession({
+        sdk,
+        store,
+        pluginId: "any-terminal",
+        threadId: "thr_1",
+        fenceKey: "fk_1",
+        command: "echo hi",
+        initialCols: 80,
+        previousTerminalId: null,
+      }),
+    "any-terminal:fk_1",
+  );
+  assert.equal(guard.isLocked("any-terminal:fk_1"), true);
+  assert.equal(guard.isLocked("any-terminal:fk_2"), false);
+
+  const dup = await guard.runExclusive(async () => "nope", "any-terminal:fk_1");
+  assert.equal(dup.executed, false);
+
+  release();
+  await p1;
+  unsub();
+
+  assert.equal(notified, 1);
+  assert.equal(store.getSession("any-terminal", "fk_1"), "term_sub_1");
+  assert.equal(guard.isLocked("any-terminal:fk_1"), false);
+});
+
+test("#8 pending.output is clipped before sessionStorage write and streaming chunks do not spam sessionStorage", async () => {
+  const storage = new FakeStorage();
+  let setCalls = 0;
+  const origSet = storage.setItem.bind(storage);
+  storage.setItem = (k, v) => {
+    setCalls += 1;
+    origSet(k, v);
+  };
+  const store = new RunStore(storage);
+  const delivery = new DeliveryCoordinator();
+
+  store.writeRun("any-terminal", "thr_1", "term_big", {
+    threadId: "thr_1",
+    command: "yes",
+    nonce: "nbig",
+    language: "sh",
+    reported: false,
+  });
+  setCalls = 0;
+
+  let poll = 0;
+  const sent: string[] = [];
+  const sdk = makeMockSdk({
+    async output(): Promise<TerminalOutputLike> {
+      poll += 1;
+      if (poll === 1) {
+        return {
+          chunks: [makeChunk("\x1b]777;bb-any-terminal;nbig;start\x07", 1)],
+          exitCode: null,
+          nextSeq: 2,
+          status: "running",
+          truncated: false,
+        };
+      }
+      if (poll === 2) {
+        return {
+          chunks: [makeChunk("y".repeat(50_000), 2)],
+          exitCode: null,
+          nextSeq: 3,
+          status: "running",
+          truncated: false,
+        };
+      }
+      if (poll === 3) {
+        return {
+          chunks: [makeChunk("\x1b]777;bb-any-terminal;nbig;exit;0\x07", 3)],
+          exitCode: null,
+          nextSeq: 4,
+          status: "running",
+          truncated: false,
+        };
+      }
+      return { chunks: [], exitCode: null, nextSeq: 4, status: "running", truncated: false };
+    },
+    async send(args) {
+      sent.push(args.input[0]!.text);
+    },
+  });
+
+  // Finish while autoSend is undefined so pending stays in storage for inspection
+  let autoSend: boolean | undefined = undefined;
+  const h = attachTerminalSession({
+    sdk,
+    store,
+    delivery,
+    pluginId: "any-terminal",
+    threadId: "thr_1",
+    terminalId: "term_big",
+    term: new FakeTerminal(),
+    getAutoSend: () => autoSend,
+    onState: () => {},
+    onError: () => {},
+    pollFastMs: 15,
+  });
+  try {
+    await sleep(120);
+    // Streaming polls (1 and 2) wrote ZERO times to sessionStorage; only finishRun (poll 3) wrote once!
+    assert.equal(setCalls, 1);
+    const saved = store.readRun("any-terminal", "thr_1", "term_big");
+    assert.ok(saved?.pending !== undefined);
+    assert.equal(saved.pending.output.length, 20_000);
+    assert.equal(saved.pending.omittedChars, 30_000);
+
+    // Deliver now -> message includes exact omitted count!
+    autoSend = true;
+    await h.reconcilePendingDelivery(false);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /first 30000 chars omitted/);
+  } finally {
+    h.dispose();
+  }
 });

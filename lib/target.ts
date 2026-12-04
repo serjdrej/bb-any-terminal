@@ -217,8 +217,10 @@ export async function resolveShellTarget(
     }
   }
 
-  // 3. Fallback: inspect host filesystem roots when paths are still indeterminate (e.g. `//server/share`).
-  if (os === null && hostId !== null) {
+  // 3. Fallback: inspect host directory when OS is still indeterminate (e.g. `//server/share`)
+  // or when Windows was inferred from a path outside `C:\Users\<name>` (e.g. `storageLocation`
+  // failed and `environment.path` is `C:\work\app`), so per-user `pwsh.exe` locations stay discoverable.
+  if (hostId !== null && (os === null || (os === "windows" && extractWindowsUserHome(knownPaths) === null))) {
     try {
       const dir = await sdk.hosts.directory({ hostId });
       adoptHost(hostId, [dir.directory, ...dir.roots]);
