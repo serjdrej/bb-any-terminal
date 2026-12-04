@@ -287,3 +287,15 @@ export function decodeBase64(data: string): Uint8Array {
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
+
+/**
+ * Windows ConPTY repaints the full console height on resize by writing runs of
+ * `\r\n\x1b[K` blank padding lines before moving the cursor back up (`\x1b[row;colH`).
+ * When a terminal is resized taller (e.g. 60 rows in the side panel) while also shown in
+ * a compact inline viewport (14 rows), those padding lines overflow into scrollback as
+ * empty black screens. Replacing trailing padding runs with `\x1b[J` (Erase to End of
+ * Display) preserves screen clearing with zero spurious blank scrollback lines.
+ */
+export function sanitizeConPtyRepaint(text: string): string {
+  return text.replace(/(?:\r\n\x1b\[K){2,}(?=\x1b\[(?:\d+;\d+)?H)/g, "\x1b[J");
+}

@@ -16,6 +16,7 @@ import {
   newNonce,
   parseWrapperOsc,
   resultMessage,
+  sanitizeConPtyRepaint,
   terminalTitle,
   wrapperArgv,
 } from "./command.ts";
@@ -91,6 +92,17 @@ test("base64 roundtrip keeps UTF-8 and UTF-16LE", () => {
   const text = "echo привет 🚀 ‘quoted’";
   assert.equal(new TextDecoder().decode(decodeBase64(encodeBase64(text))), text);
   assert.equal(encodeUtf16LeBase64(text), Buffer.from(text, "utf16le").toString("base64"));
+});
+
+test("sanitizeConPtyRepaint collapses ConPTY trailing blank-line resize padding to ED0", () => {
+  const realBlankLine = "C:\\work\\app\x1b[K\r\n\x1b[K\r\nPS C:\\work\\app>\x1b[K";
+  const padding = "\r\n\x1b[K".repeat(40);
+  const input = `\x1b[?25l\x1b[H${realBlankLine}${padding}\x1b[8;18H\x1b[?25h`;
+  const cleaned = sanitizeConPtyRepaint(input);
+  assert.equal(cleaned, `\x1b[?25l\x1b[H${realBlankLine}\x1b[J\x1b[8;18H\x1b[?25h`);
+  // Does not touch normal output without trailing cursor-home/reposition sequence.
+  const normal = "line1\x1b[K\r\n\x1b[K\r\n\x1b[Kline2";
+  assert.equal(sanitizeConPtyRepaint(normal), normal);
 });
 
 test("wrapperArgv returns POSIX launcher by default and PowerShell EncodedCommand on Windows", () => {

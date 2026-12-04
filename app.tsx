@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   definePluginApp,
   experimental_copyToClipboard,
@@ -24,6 +24,7 @@ import {
   newNonce,
   parseWrapperOsc,
   resultMessage,
+  sanitizeConPtyRepaint,
   terminalTitle,
   wrapperArgv,
 } from "@/lib/command";
@@ -36,6 +37,7 @@ interface RunRecord {
   nonce: string;
   language: string;
   reported: boolean;
+  initialCols?: number;
 }
 interface QueuedResult {
   terminalId: string;
@@ -48,6 +50,8 @@ interface QueuedResult {
 const MIN_ROWS = 3;
 /** The pty always gets this height, so full-screen programs lay out for the capped window. */
 const MAX_ROWS = 14;
+const FONT_SIZE = 12;
+const FONT_FAMILY = "ui-monospace, SFMono-Regular, Menlo, monospace";
 const POLL_FAST_MS = 60;
 const POLL_IDLE_MAX_MS = 250;
 /**
@@ -55,6 +59,19 @@ const POLL_IDLE_MAX_MS = 250;
  * with real `out.exitCode`) from Ctrl-C (shell stays `running` at prompt -> report 130).
  */
 const ABORT_SETTLE_MS = 350;
+
+function estimateCols(element: HTMLElement | null): number {
+  if (element === null) return 100;
+  const width = element.clientWidth - 28;
+  if (!Number.isFinite(width) || width < 120) return 100;
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  if (ctx === null) return 100;
+  ctx.font = `${FONT_SIZE}px ${FONT_FAMILY}`;
+  const charWidth = ctx.measureText("M".repeat(20)).width / 20;
+  if (!Number.isFinite(charWidth) || charWidth <= 0) return 100;
+  return Math.max(40, Math.min(240, Math.floor(width / charWidth)));
+}
 
 /** Storage lives per browser tab and is scoped by pluginId to avoid collisions with other plugins. */
 const sessionKey = (pluginId: string, fenceKey: string) => `${pluginId}:session:${fenceKey}`;
@@ -71,6 +88,9 @@ function readRun(pluginId: string, terminalId: string): RunRecord | null {
       nonce: value.nonce,
       language: typeof value.language === "string" ? value.language : "sh",
       reported: value.reported === true,
+      ...(typeof value.initialCols === "number" && Number.isFinite(value.initialCols)
+        ? { initialCols: value.initialCols }
+        : {}),
     };
   } catch {
     return null;
@@ -154,9 +174,12 @@ function useInlineTerminal(
   threadId: string,
   fenceKey: string | null,
   autoSend: boolean | undefined,
+  cardRef: RefObject<HTMLDivElement | null>,
 ) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const handedOffToPanelRef = useRef(false);
+  const lastSentColsRef = useRef<number | null>(null);
   const storedSession = (key: string | null) =>
     key === null ? null : sessionStorage.getItem(sessionKey(pluginId, key));
   const [boundKey, setBoundKey] = useState(fenceKey);
@@ -222,10 +245,15 @@ function useInlineTerminal(
   useEffect(() => {
     const host = hostRef.current;
     if (terminalId === null || host === null) return;
+    const initialRun = readRun(pluginId, terminalId);
+    const isWindows = initialRun?.language === "powershell";
+    handedOffToPanelRef.current = false;
+    lastSentColsRef.current = initialRun?.initialCols ?? null;
+
     const term = new Terminal({
-      rows: MIN_ROWS,
-      fontSize: 12,
-      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+      rows: isWindows ? MAX_ROWS : MIN_ROWS,
+      fontSize: FONT_SIZE,
+      fontFamily: FONT_FAMILY,
       cursorBlink: true,
       scrollback: 5000,
       theme: themeFrom(host),
@@ -234,7 +262,7 @@ function useInlineTerminal(
     term.loadAddon(fit);
     term.open(host);
     termRef.current = term;
-    if (readRun(pluginId, terminalId)?.reported === false) term.focus();
+    if (initialRun?.reported === false) term.focus();
 
     let disposed = false;
     let exited = false;
@@ -300,8 +328,13 @@ function useInlineTerminal(
       const size = fit.proposeDimensions();
       if (size === undefined || !Number.isFinite(size.cols) || size.cols < 2) return;
       if (size.cols !== term.cols) term.resize(size.cols, term.rows);
+      if (handedOffToPanelRef.current) return;
+      const prev = lastSentColsRef.current;
+      if (prev !== null && Math.abs(size.cols - prev) <= 2) return;
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
+        if (disposed || handedOffToPanelRef.current) return;
+        lastSentColsRef.current = term.cols;
         void sdk.terminals.resize({ terminalId, cols: term.cols, rows: MAX_ROWS }).catch(() => {});
       }, 120);
     };
@@ -310,6 +343,7 @@ function useInlineTerminal(
     pushSize();
 
     const fitRowsToContent = () => {
+      if (isWindows) return;
       const buffer = term.buffer.active;
       const usedRows = buffer.baseY + buffer.cursorY + 1;
       const rows = buffer.type === "alternate" ? MAX_ROWS : Math.min(MAX_ROWS, Math.max(MIN_ROWS, usedRows));
@@ -317,6 +351,7 @@ function useInlineTerminal(
     };
     const writeSub = term.onWriteParsed(fitRowsToContent);
     const bufferSub = term.buffer.onBufferChange(fitRowsToContent);
+    const decoder = isWindows ? new TextDecoder("utf-8") : null;
 
     void (async () => {
       let sinceSeq: number | undefined;
@@ -330,12 +365,24 @@ function useInlineTerminal(
             signal: abort.signal,
           });
           if (disposed) return;
-          for (const chunk of out.chunks) term.write(decodeBase64(chunk.dataBase64));
+          if (decoder !== null) {
+            let batch = "";
+            for (const chunk of out.chunks) {
+              batch += decoder.decode(decodeBase64(chunk.dataBase64), { stream: true });
+            }
+            if (batch !== "") term.write(sanitizeConPtyRepaint(batch));
+          } else {
+            for (const chunk of out.chunks) term.write(decodeBase64(chunk.dataBase64));
+          }
           sinceSeq = out.nextSeq;
           if (out.status === "exited" || out.status === "disconnected") {
             exited = true;
             clearTimeout(abortTimer);
             abortTimer = undefined;
+            if (decoder !== null) {
+              const tail = decoder.decode();
+              if (tail !== "") term.write(sanitizeConPtyRepaint(tail));
+            }
             term.write("", () => {
               if (disposed) return;
               if (out.status === "exited") {
@@ -395,10 +442,11 @@ function useInlineTerminal(
       try {
         const target = await resolveShellTarget(sdk, threadId);
         const argv = wrapperArgv(command, nonce, target);
+        const initialCols = estimateCols(cardRef.current);
         const session = await sdk.terminals.create({
           scope: { kind: "thread", threadId },
           start: { mode: "argv", argv },
-          cols: 100,
+          cols: initialCols,
           rows: MAX_ROWS,
           title: terminalTitle(command),
         });
@@ -407,6 +455,7 @@ function useInlineTerminal(
           nonce,
           language: target.kind === "windows" ? "powershell" : "sh",
           reported: false,
+          initialCols,
         };
         sessionStorage.setItem(runKey(pluginId, session.id), JSON.stringify(record));
         remember(session.id);
@@ -415,8 +464,23 @@ function useInlineTerminal(
         setError(errorText(cause));
       }
     },
-    [sdk, pluginId, threadId, remember],
+    [sdk, pluginId, threadId, remember, cardRef],
   );
+
+  const markHandedOffToPanel = useCallback(() => {
+    handedOffToPanelRef.current = true;
+  }, []);
+
+  const focusInline = useCallback(() => {
+    handedOffToPanelRef.current = false;
+    const term = termRef.current;
+    if (term === null) return;
+    term.focus();
+    if (terminalId !== null && lastSentColsRef.current !== term.cols) {
+      lastSentColsRef.current = term.cols;
+      void sdk.terminals.resize({ terminalId, cols: term.cols, rows: MAX_ROWS }).catch(() => {});
+    }
+  }, [sdk, terminalId]);
 
   const close = useCallback(async () => {
     if (terminalId !== null) {
@@ -429,7 +493,7 @@ function useInlineTerminal(
     setError(null);
   }, [sdk, pluginId, terminalId, remember]);
 
-  return { hostRef, termRef, terminalId, state, error, run, close };
+  return { hostRef, termRef, terminalId, state, error, run, close, markHandedOffToPanel, focusInline };
 }
 
 const headerButtonClass = "h-6 gap-1 px-2 text-xs";
@@ -439,12 +503,13 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
   const pluginId = experimental_usePluginId();
   const navigate = useBbNavigate();
   const settings = useSettings();
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const autoSend = settings.values === undefined ? undefined : settings.values.autoSendResult !== false;
   const command = commandFromFence(code, language);
   const ready = status !== "streaming" && command !== "";
   const baseKey = ready ? `${message.threadId}#${message.id}#${language}#${index}#${hashText(command)}` : null;
   const fenceKey = useClaimedFenceKey(baseKey);
-  const term = useInlineTerminal(sdk, pluginId, message.threadId, fenceKey, autoSend);
+  const term = useInlineTerminal(sdk, pluginId, message.threadId, fenceKey, autoSend, cardRef);
   const live = term.state === "running" || term.state === "starting";
   const hasSession = term.terminalId !== null;
   const [copied, setCopied] = useState(false);
@@ -463,6 +528,7 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
 
   return (
     <div
+      ref={cardRef}
       className="my-2 overflow-hidden rounded-md border border-border bg-card text-card-foreground"
       data-any-terminal-fence={fenceKey ?? ""}
     >
@@ -484,7 +550,10 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
               className={headerButtonClass}
               aria-label="Open in terminal panel"
               onClick={() => {
-                if (term.terminalId !== null) void navigate.experimental_openTerminal({ terminalId: term.terminalId });
+                if (term.terminalId !== null) {
+                  term.markHandedOffToPanel();
+                  void navigate.experimental_openTerminal({ terminalId: term.terminalId });
+                }
               }}
             >
               <Icon name="Terminal" className="size-3.5" />
@@ -528,24 +597,10 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
 
       {hasSession ? (
         <div
-          className="group relative border-t border-border bg-card p-1.5 text-card-foreground"
-          onClick={() => term.termRef.current?.focus()}
+          className="relative border-t border-border bg-card p-1.5 text-card-foreground"
+          onClick={() => term.focusInline()}
         >
           <div ref={term.hostRef} className="w-full" />
-          {live ? (
-            <Button
-              size="icon"
-              variant="ghost"
-              className="absolute right-1.5 top-1.5 z-10 size-6 text-muted-foreground opacity-60 hover:opacity-100 group-hover:opacity-100"
-              aria-label="Open in terminal panel"
-              onClick={(event) => {
-                event.stopPropagation();
-                if (term.terminalId !== null) void navigate.experimental_openTerminal({ terminalId: term.terminalId });
-              }}
-            >
-              <Icon name="Terminal" className="size-3.5" />
-            </Button>
-          ) : null}
         </div>
       ) : null}
     </div>
