@@ -4,6 +4,14 @@
   "private": true,
   "description": "Cross-platform inline terminal for shell code blocks in chat (PowerShell on Windows, zsh/bash/sh on macOS and Linux).",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/serjdrej/bb-any-terminal.git"
+  },
+  "homepage": "https://github.com/serjdrej/bb-any-terminal#readme",
+  "bugs": {
+    "url": "https://github.com/serjdrej/bb-any-terminal/issues"
+  },
   "type": "module",
   "engines": {
     "bb": ">=0.48",
