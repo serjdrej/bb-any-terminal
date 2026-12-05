@@ -4,6 +4,18 @@
   "private": true,
   "description": "Cross-platform inline terminal for shell code blocks in chat (PowerShell on Windows, zsh/bash/sh on macOS and Linux).",
   "license": "MIT",
+  "keywords": [
+    "bb-plugin",
+    "terminal",
+    "shell",
+    "powershell",
+    "pwsh",
+    "windows",
+    "bash",
+    "zsh",
+    "inline-terminal",
+    "code-blocks"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/serjdrej/bb-any-terminal.git"
@@ -19,12 +31,18 @@
   },
   "bb": {
     "name": "AnyTerminal",
-    "description": "Adds a Run button inside shell code blocks in agent replies, opens an interactive terminal (pwsh/powershell on Windows, zsh/bash/sh on POSIX), and sends the result back to the agent.",
+    "description": "Run shell code blocks in chat with an interactive terminal on Windows and macOS/Linux, and send results to the agent.",
     "branding": {
       "icon": "Terminal"
     },
     "server": "./server.ts",
     "app": "./app.tsx"
+  },
+  "bbMarketplace": {
+    "category": "command-line",
+    "secondaryCategories": [
+      "thread-content"
+    ]
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.3.0",
@@ -44,7 +62,7 @@
     "typescript": "^5.7.0"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test lib/command.test.ts lib/target.test.ts lib/session.test.ts",
+    "test": "node --experimental-strip-types --test lib/command.test.ts lib/target.test.ts lib/session.test.ts lib/theme.test.ts",
     "typecheck": "tsc -p .",
     "build": "bb plugin build"
   }

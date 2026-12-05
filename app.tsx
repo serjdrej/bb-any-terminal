@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import {
   definePluginApp,
   experimental_copyToClipboard,
+  experimental_useCodeTheme,
   experimental_usePluginId,
   useBbNavigate,
   useSdk,
@@ -29,6 +30,7 @@ import {
   type RunState,
   type TerminalSessionSdk,
 } from "@/lib/session";
+import { xtermThemeFromCodeTheme, type CodeThemeStateLike } from "@/lib/theme";
 
 type Sdk = ReturnType<typeof useSdk>;
 
@@ -48,66 +50,28 @@ function estimateCols(element: HTMLElement | null): number {
   return Math.max(40, Math.min(240, Math.floor(width / charWidth)));
 }
 
-/** Resolves a non-transparent CSS color (oklch, var-based, etc.) to rgb() via canvas. */
-function parseRgba(cssValue: string): [number, number, number, number] | null {
-  const trimmed = cssValue.trim();
-  if (trimmed === "" || trimmed === "transparent") return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 1;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (ctx === null) return null;
-  ctx.clearRect(0, 0, 1, 1);
-  ctx.fillStyle = trimmed;
-  ctx.fillRect(0, 0, 1, 1);
-  const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
-  if (a === 0) return null;
-  return [r, g, b, a];
+/** Fallback theme used only during the brief moment before `experimental_useCodeTheme().theme` resolves. */
+function fallbackThemeForMode(mode: "dark" | "light"): ITheme {
+  return mode === "light"
+    ? {
+        background: "#ffffff",
+        foreground: "#111111",
+        cursor: "#111111",
+        selectionBackground: "rgba(128, 128, 128, 0.35)",
+      }
+    : {
+        background: "#111111",
+        foreground: "#eeeeee",
+        cursor: "#eeeeee",
+        selectionBackground: "rgba(128, 128, 128, 0.35)",
+      };
 }
 
-/**
- * Composites non-transparent ancestor backgrounds bottom-up so transparent xterm hosts
- * never collapse to pure black (`rgb(0, 0, 0)`) in light mode.
- */
-function resolveEffectiveBackground(element: HTMLElement, fallback: string): string {
-  const layers: string[] = [];
-  let node: HTMLElement | null = element;
-  while (node !== null) {
-    const bg = getComputedStyle(node).backgroundColor;
-    const rgba = parseRgba(bg);
-    if (rgba !== null) {
-      layers.push(bg);
-      if (rgba[3] === 255) break;
-    }
-    node = node.parentElement;
+function resolveTerminalTheme(codeTheme: CodeThemeStateLike): ITheme {
+  if (codeTheme.theme !== null) {
+    return xtermThemeFromCodeTheme(codeTheme.theme);
   }
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 1;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (ctx === null) return fallback;
-  ctx.fillStyle = fallback;
-  ctx.fillRect(0, 0, 1, 1);
-  for (let i = layers.length - 1; i >= 0; i -= 1) {
-    ctx.fillStyle = layers[i]!;
-    ctx.fillRect(0, 0, 1, 1);
-  }
-  const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
-  return `rgb(${r}, ${g}, ${b})`;
-}
-
-function themeFrom(element: HTMLElement): ITheme {
-  const style = getComputedStyle(element);
-  const fgRgba = parseRgba(style.color);
-  const foreground = fgRgba !== null ? `rgb(${fgRgba[0]}, ${fgRgba[1]}, ${fgRgba[2]})` : "#eee";
-  const fgLuminance =
-    fgRgba !== null ? 0.2126 * fgRgba[0] + 0.7152 * fgRgba[1] + 0.0722 * fgRgba[2] : 238;
-  const bgFallback = fgLuminance < 128 ? "#ffffff" : "#111111";
-  const background = resolveEffectiveBackground(element, bgFallback);
-  return {
-    background,
-    foreground,
-    cursor: foreground,
-    selectionBackground: "rgba(128, 128, 128, 0.35)",
-  };
+  return fallbackThemeForMode(codeTheme.mode);
 }
 
 function isElementVisible(element: HTMLElement): boolean {
@@ -120,9 +84,11 @@ function useInlineTerminal(
   threadId: string,
   fenceKey: string | null,
   autoSend: boolean | undefined,
+  codeTheme: CodeThemeStateLike,
   cardRef: RefObject<HTMLDivElement | null>,
 ) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
   const handleRef = useRef<AttachedSessionHandle | null>(null);
   const mountedRef = useRef(true);
 
@@ -143,6 +109,8 @@ function useInlineTerminal(
   fenceKeyRef.current = fenceKey;
   const autoSendRef = useRef(autoSend);
   autoSendRef.current = autoSend;
+  const codeThemeRef = useRef(codeTheme);
+  codeThemeRef.current = codeTheme;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -186,6 +154,13 @@ function useInlineTerminal(
     }
   }, [autoSend]);
 
+  // Apply BB's active code theme (including ANSI palette) live whenever mode or palette changes.
+  useEffect(() => {
+    if (termRef.current !== null) {
+      termRef.current.options.theme = resolveTerminalTheme(codeTheme);
+    }
+  }, [codeTheme]);
+
   useEffect(() => {
     const host = hostRef.current;
     if (terminalId === null || host === null) return;
@@ -198,11 +173,12 @@ function useInlineTerminal(
       fontFamily: FONT_FAMILY,
       cursorBlink: true,
       scrollback: 5000,
-      theme: themeFrom(host),
+      theme: resolveTerminalTheme(codeThemeRef.current),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    termRef.current = term;
     if (initialRun?.reported === false) term.focus();
 
     const handle = attachTerminalSession({
@@ -239,25 +215,11 @@ function useInlineTerminal(
     observer.observe(host);
     pushSize();
 
-    // Live theme sync when the user switches BB Light/Dark mode while the terminal is open.
-    const syncTheme = () => {
-      term.options.theme = themeFrom(host);
-    };
-    const themeObserver = new MutationObserver(syncTheme);
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "style", "data-theme", "data-mode"],
-    });
-    const media =
-      typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-    media?.addEventListener?.("change", syncTheme);
-
     return () => {
-      themeObserver.disconnect();
-      media?.removeEventListener?.("change", syncTheme);
       observer.disconnect();
       handle.dispose();
       if (handleRef.current === handle) handleRef.current = null;
+      if (termRef.current === term) termRef.current = null;
       term.dispose();
     };
   }, [sdk, pluginId, threadId, terminalId]);
@@ -345,10 +307,11 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
   const pluginId = experimental_usePluginId();
   const navigate = useBbNavigate();
   const settings = useSettings();
+  const codeTheme = experimental_useCodeTheme();
   const cardRef = useRef<HTMLDivElement | null>(null);
   const autoSend = settings.values === undefined ? undefined : settings.values.autoSendResult !== false;
   const command = commandFromFence(code, language);
-  const ready = status !== "streaming" && command !== "";
+  const ready = status === "closed" && command !== "";
   const fenceKey = ready
     ? makeFenceKey({
         threadId: message.threadId,
@@ -359,7 +322,8 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
         command,
       })
     : null;
-  const term = useInlineTerminal(sdk, pluginId, message.threadId, fenceKey, autoSend, cardRef);
+  const term = useInlineTerminal(sdk, pluginId, message.threadId, fenceKey, autoSend, codeTheme, cardRef);
+  const terminalTheme = resolveTerminalTheme(codeTheme);
   const live = term.state === "running" || term.state === "starting";
   const hasSession = term.terminalId !== null;
   const [copied, setCopied] = useState(false);
@@ -421,7 +385,13 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
               variant="secondary"
               className={headerButtonClass}
               disabled={!ready || fenceKey === null || term.busy || term.state === "starting"}
-              aria-label={ready ? `Run in this thread shell: ${command}` : "Waiting for the block to finish"}
+              aria-label={
+                ready
+                  ? `Run in this thread shell: ${command}`
+                  : status === "unclosed"
+                    ? "Cannot run an incomplete (unclosed) code block"
+                    : "Waiting for the block to finish"
+              }
               onClick={() => void term.startOrRestart(command)}
             >
               <Icon name={hasSession ? "RotateCcw" : "Play"} className="size-3.5" />
@@ -472,10 +442,11 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
 
       {hasSession ? (
         <div
-          className="relative border-t border-border bg-card p-1.5 text-card-foreground"
+          className="relative border-t border-border p-1.5"
+          style={{ backgroundColor: terminalTheme.background }}
           onClick={term.focusInline}
         >
-          <div ref={term.hostRef} className="w-full bg-card text-card-foreground" />
+          <div ref={term.hostRef} className="w-full" />
         </div>
       ) : null}
     </div>
