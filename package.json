@@ -42,6 +42,11 @@
     "category": "command-line",
     "secondaryCategories": [
       "thread-content"
+    ],
+    "screenshots": [
+      "./screenshots/inline-terminal.png",
+      "./screenshots/terminal-panel.png",
+      "./screenshots/light-theme.png"
     ]
   },
   "dependencies": {
