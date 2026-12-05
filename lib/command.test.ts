@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
   ConPtySanitizer,
+  MAX_BB_ARGV_CHARS,
   SHELL_LANGUAGES,
   buildWindowsBootstrap,
   clipOutput,
@@ -181,27 +182,45 @@ test("ConPtySanitizer protects alternate-screen TUI, normalizes repaint right af
   assert.equal(i1 + i2, "line1\r\n\x1b[K\r\n\x1b[K");
 });
 
-test("wrapperArgv returns POSIX launcher by default and PowerShell EncodedCommand on Windows", () => {
+test("wrapperArgv keeps every argv element within BB's 10,000-char schema limit on POSIX and Windows", () => {
   const posix = wrapperArgv("echo hi", "n1");
   assert.equal(posix[0], "/bin/sh");
   assert.equal(posix[1], "-c");
   assert.equal(posix[4], "echo hi");
   assert.equal(posix[5], "n1");
+  for (const part of posix) {
+    assert.ok(part.length <= MAX_BB_ARGV_CHARS, `POSIX argv element exceeded ${MAX_BB_ARGV_CHARS}: ${part.length}`);
+  }
 
   const win = wrapperArgv("Write-Output 'hi'", "n1", { kind: "windows", shell: "pwsh.exe" });
   assert.equal(win[0], "pwsh.exe");
   assert.equal(win[1], "-NoLogo");
   assert.equal(win[2], "-NoExit");
-  assert.equal(win[3], "-EncodedCommand");
-  const decoded = Buffer.from(win[4]!, "base64").toString("utf16le");
+  assert.equal(win[3], "-Command");
+  assert.match(win[4]!, /Invoke-Expression/);
+  for (const part of win) {
+    assert.ok(part.length <= MAX_BB_ARGV_CHARS, `Windows argv element exceeded ${MAX_BB_ARGV_CHARS}: ${part.length}`);
+  }
+  const b64Chunks = win.slice(5, -1).map((c) => c.replace(/^\'|\'\+?$/g, "")).join("");
+  const decoded = new TextDecoder().decode(decodeBase64(b64Chunks));
   assert.match(decoded, /bb-any-terminal;n1;start/);
   assert.match(decoded, /bb-any-terminal;n1;exit;/);
   assert.match(decoded, /bb-any-terminal;n1;aborted/);
   assert.match(decoded, /Function:\\prompt/);
 
+  // Medium-large 8 KB script stays under per-arg 10,000 limit by chunking across argv elements
+  const winLarge = wrapperArgv(`# ${"x".repeat(8_000)}\nWrite-Output ok`, "n1", { kind: "windows", shell: "pwsh.exe" });
+  for (const part of winLarge) {
+    assert.ok(part.length <= MAX_BB_ARGV_CHARS, `Large Windows argv element exceeded ${MAX_BB_ARGV_CHARS}: ${part.length}`);
+  }
+
   assert.throws(() => buildWindowsBootstrap("echo hi", "bad;nonce"), /Invalid nonce/);
   assert.throws(
-    () => wrapperArgv("x".repeat(12_000), "n1", { kind: "windows", shell: "pwsh.exe" }),
+    () => wrapperArgv("x".repeat(25_000), "n1", { kind: "windows", shell: "pwsh.exe" }),
+    /too long/i,
+  );
+  assert.throws(
+    () => wrapperArgv("x".repeat(10_001), "n1", { kind: "posix" }),
     /too long/i,
   );
 });
@@ -421,8 +440,24 @@ for (const shell of ["pwsh.exe", "powershell.exe"]) {
   });
 
   test(`Windows ConPTY interactive -NoExit (exit N, Ctrl-C, and custom prompt preservation) under ${shell}`, { skip: !hasExecutable(shell) }, () => {
-    const runConPty = (script: string, extraArgs: string[]) => {
-      const encoded = encodeUtf16LeBase64(script);
+    const runConPty = (script: string, extraArgs: string[], viaCommandChunked = true) => {
+      const args = viaCommandChunked
+        ? (() => {
+            const b64 = encodeBase64(script);
+            const parts: string[] = [];
+            for (let i = 0; i < b64.length; i += 7000) {
+              const seg = `'${b64.slice(i, i + 7000)}'`;
+              parts.push(i + 7000 < b64.length ? `${seg}+` : seg);
+            }
+            const cmdArgs = [
+              "-Command",
+              "Microsoft.PowerShell.Utility\\Invoke-Expression([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(",
+              ...parts,
+              ")))",
+            ].join(" ");
+            return ["-CommandArgsBase64", encodeBase64(cmdArgs)];
+          })()
+        : ["-BootstrapBase64", encodeUtf16LeBase64(script)];
       const proc = spawnSync(
         shell,
         [
@@ -434,8 +469,7 @@ for (const shell of ["pwsh.exe", "powershell.exe"]) {
           winConPtyScript,
           "-Shell",
           shell,
-          "-BootstrapBase64",
-          encoded,
+          ...args,
           ...extraArgs,
         ],
         { encoding: "utf8", timeout: 30_000 },

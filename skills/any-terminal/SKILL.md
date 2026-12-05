@@ -51,5 +51,5 @@ same terminal are not.
 
 - The user decides whether to run it. Until a `[any-terminal]` result message arrives, don't assume the block ran.
 - The session belongs to the thread. The **Panel** button opens it in the thread's terminal panel; `exit` ends the shell.
-- On Windows, `-EncodedCommand` limits individual blocks to ~8 KB; for larger scripts, save to a `.ps1` file and run it.
+- On Windows, individual command blocks are limited to ~15 KB (10 KB on POSIX); for larger scripts, save to a script file and run it.
 - On Windows, recording the initial block command in `PSReadLine` interactive history is best-effort because `PSReadLine` initializes its history queue lazily in freshly launched shells.

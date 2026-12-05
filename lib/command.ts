@@ -82,6 +82,9 @@ export const EXIT_OSC = 777;
 const OSC_PREFIX = "bb-any-terminal;";
 const NONCE_PATTERN = /^[A-Za-z0-9_-]+$/;
 const MAX_WINDOWS_CMDLINE = 32_000;
+/** BB's `terminals.create` schema enforces <= 10,000 chars per argv string. */
+export const MAX_BB_ARGV_CHARS = 10_000;
+const WINDOWS_B64_CHUNK_CHARS = 7_000;
 
 export type WrapperSignal =
   | { kind: "start" }
@@ -413,7 +416,11 @@ export function buildWindowsBootstrap(command: string, nonce: string): string {
 
 /**
  * Returns the platform-appropriate argv to launch an interactive shell and run `command`.
- * POSIX passes command and nonce as argv; Windows encodes the bootstrap into `-EncodedCommand`.
+ * - POSIX passes command and nonce as argv to `/bin/sh -c`.
+ * - Windows encodes the UTF-8 bootstrap as Base64 and passes it via `-NoLogo -NoExit -Command`
+ *   using `Microsoft.PowerShell.Utility\Invoke-Expression` with chunks <= 7,000 chars each,
+ *   staying strictly under BB's 10,000-char per-argv-element schema limit and using only
+ *   quote/metacharacter-safe ASCII (`[A-Za-z0-9()+'.\\:/=-]`).
  */
 export function wrapperArgv(
   command: string,
@@ -422,13 +429,33 @@ export function wrapperArgv(
 ): string[] {
   if (target.kind === "windows") {
     const bootstrap = buildWindowsBootstrap(command, nonce);
-    const encoded = encodeUtf16LeBase64(bootstrap);
-    if (target.shell.length + encoded.length + 64 > MAX_WINDOWS_CMDLINE) {
+    const encoded = encodeBase64(bootstrap);
+    const chunks: string[] = [];
+    for (let offset = 0; offset < encoded.length; offset += WINDOWS_B64_CHUNK_CHARS) {
+      const part = `'${encoded.slice(offset, offset + WINDOWS_B64_CHUNK_CHARS)}'`;
+      chunks.push(offset + WINDOWS_B64_CHUNK_CHARS < encoded.length ? `${part}+` : part);
+    }
+    const argv = [
+      target.shell,
+      "-NoLogo",
+      "-NoExit",
+      "-Command",
+      "Microsoft.PowerShell.Utility\\Invoke-Expression([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(",
+      ...chunks,
+      ")))",
+    ];
+    const totalLength = argv.reduce((sum, part) => sum + part.length + 3, 0);
+    if (totalLength > MAX_WINDOWS_CMDLINE) {
       throw new Error(
-        "Command is too long for Windows PowerShell -EncodedCommand (limit ~8 KB). Save it to a script file and run it instead.",
+        "Command is too long for Windows PowerShell command line (~15 KB limit). Save it to a script file and run it instead.",
       );
     }
-    return [target.shell, "-NoLogo", "-NoExit", "-EncodedCommand", encoded];
+    return argv;
+  }
+  if (command.length > MAX_BB_ARGV_CHARS) {
+    throw new Error(
+      "Command is too long for a single shell argument (10,000 char limit). Save it to a script file and run it instead.",
+    );
   }
   return ["/bin/sh", "-c", LAUNCH, "inline-terminal", command, nonce];
 }

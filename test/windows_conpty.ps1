@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Shell,
-  [Parameter(Mandatory = $true)][string]$BootstrapBase64,
+  [string]$BootstrapBase64 = "",
+  [string]$CommandArgsBase64 = "",
   [int]$InterruptAfterMs = 0,
   [string]$TypedAfterPrompt = "",
   [int]$TimeoutMs = 10000
@@ -196,7 +197,12 @@ public static class ConPtyRunner {
 
 Add-Type -TypeDefinition $code -Language CSharp
 $quotedShell = if ($Shell -match '\s') { "`"$Shell`"" } else { $Shell }
-$cmdLine = "$quotedShell -NoLogo -NoProfile -NoExit -EncodedCommand $BootstrapBase64"
+if ($CommandArgsBase64 -ne "") {
+  $argsText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CommandArgsBase64))
+  $cmdLine = "$quotedShell -NoLogo -NoProfile -NoExit $argsText"
+} else {
+  $cmdLine = "$quotedShell -NoLogo -NoProfile -NoExit -EncodedCommand $BootstrapBase64"
+}
 $res = [ConPtyRunner]::Run($cmdLine, $InterruptAfterMs, $TypedAfterPrompt, $TimeoutMs)
 @{
   exited = $res.Exited
