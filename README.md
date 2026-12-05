@@ -24,7 +24,8 @@ bb plugin install /path/to/bb-any-terminal
 
 ## How it works
 
-- `app.tsx` registers `experimental_codeFenceRenderer` for `bash`, `sh`, `shell`, `zsh`, `powershell`, `pwsh`, `ps1`, `console`, `shell-session`, and `terminal`. Each block renders as one card with **Run** / **Run again**, **Panel** (while running), and **Copy** right inside the block header, and opens an interactive xterm.js terminal inside the lower half of the same card.
+- `app.tsx` registers `experimental_codeFenceRenderer` for `bash`, `sh`, `shell`, `zsh`, `powershell`, `pwsh`, `ps1`, `console`, `shell-session`, and `terminal`. Each block renders as one card with **Run** / **Run again** (enabled only once `status === "closed"`), **Panel** (while running), and **Copy** right inside the block header, and opens an interactive xterm.js terminal inside the lower half of the same card.
+- `lib/theme.ts` maps BB's live VS Code code theme from `experimental_useCodeTheme()` (including the 16-color ANSI palette) directly into xterm.js.
 - `lib/target.ts` detects the thread host's OS from BB SDK paths (`threads.storageLocation()` → thread/environment → `hosts.directory().roots`) with extended-length path normalization, per-host caching, and concurrent probe deduplication (without caching transient transport errors). On Windows, `sdk.hosts.pathsExist` resolves `pwsh.exe` across standard install locations (Program Files, preview, WindowsApps, scoop, chocolatey, `.dotnet\tools`) and falls back to `powershell.exe`.
 - `lib/command.ts` builds:
   - **POSIX (macOS/Linux):** `/bin/sh -c` launcher with temporary rc shims for `zsh` (`ZDOTDIR`), `bash` (`--rcfile`), and `/bin/sh` (`ENV`), non-exported wrapper variables (so child processes never inherit the per-run nonce), `set -eu`-safe cleanup, function-scoped `eval` (handling `return N`), prior EXIT/INT trap restoration, OSC 777 markers, and history recording.

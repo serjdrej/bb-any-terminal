@@ -26,8 +26,8 @@
   },
   "type": "module",
   "engines": {
-    "bb": ">=0.48",
-    "bbPluginSdk": ">=0.6.104"
+    "bb": ">=0.51.0",
+    "bbPluginSdk": ">=0.6.216"
   },
   "bb": {
     "name": "AnyTerminal",
