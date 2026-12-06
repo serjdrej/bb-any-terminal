@@ -42,6 +42,7 @@ same terminal are not.
   - On **Windows** threads, write PowerShell syntax and tag the fence `pwsh` or `powershell`.
   - On **macOS / Linux** threads, write POSIX shell syntax and tag the fence `bash`, `sh`, or `zsh`.
 - Untagged or non-shell blocks get no **Run** button.
+- Always put runnable shell commands in ordinary top-level Markdown fenced code blocks (`bash`, `sh`, `zsh`, `pwsh`, `powershell`, etc.), never inside a `ui` (`genui`) `Code(...)` or `Walkthrough` block: `genui` components bypass AnyTerminal (no **Run** button) and render through BB's source viewer instead.
 - Explicit shell blocks (`bash`, `sh`, `zsh`, `shell`, `terminal`, `powershell`, `pwsh`, `ps1`) run **verbatim** — put only runnable script/commands inside (here-docs and here-strings are preserved intact).
 - Transcript blocks (`console`, `shell-session`) strip `$ `, `% `, or `PS> ` prompts and run only prompted lines, skipping output lines.
 - One task per block: the reported exit code reflects the block's final outcome (native exit code, cmdlet failure or `throw` → `1`, `exit N` → `N`, Ctrl-C → `130`).

@@ -263,7 +263,8 @@ IT_EOF
 esac`;
 
 /**
- * Builds the PowerShell bootstrap executed via `-NoLogo -NoExit -EncodedCommand`.
+ * Builds the PowerShell bootstrap executed by `wrapperArgv` via `-NoLogo -NoExit -Command`
+ * (UTF-8 base64 chunks joined into `Microsoft.PowerShell.Utility\Invoke-Expression`).
  * - Compatible with PowerShell 7+ (`pwsh.exe`) and Windows PowerShell 5.1 (`powershell.exe`).
  * - Command travels as UTF-8 base64, avoiding ASCII and Unicode quote breakouts.
  * - Keeps all wrapper state in a single `$__at` hashtable (preserving any pre-existing `$__at`
