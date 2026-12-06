@@ -1,17 +1,33 @@
 import type { ITheme } from "@xterm/xterm";
 
+export interface CodeThemeTokenRuleLike {
+  readonly scope?: string | readonly string[];
+  readonly settings: {
+    readonly foreground?: string;
+    readonly background?: string;
+    readonly fontStyle?: string;
+  };
+}
+
 export interface CodeThemeDataLike {
   readonly name: string;
   readonly type: "dark" | "light";
   readonly fg: string;
   readonly bg: string;
   readonly colors: Readonly<Record<string, string>>;
+  readonly tokenColors?: readonly CodeThemeTokenRuleLike[];
 }
 
 export interface CodeThemeStateLike {
   readonly mode: "dark" | "light";
   readonly name: string;
   readonly theme: CodeThemeDataLike | null;
+}
+
+export interface CodeSurfaceColors {
+  readonly background: string;
+  readonly foreground: string;
+  readonly lineNumberForeground?: string;
 }
 
 function isTransparentCssColor(value: string): boolean {
@@ -49,7 +65,7 @@ export function xtermThemeFromCodeTheme(
   codeTheme: CodeThemeDataLike,
   fallback?: { background?: string; foreground?: string },
 ): ITheme {
-  const c = codeTheme.colors;
+  const c = codeTheme.colors ?? {};
   const isLight = codeTheme.type === "light";
   const background =
     pickOpaqueColor(
@@ -129,4 +145,23 @@ export function xtermThemeFromCodeTheme(
   }
 
   return theme;
+}
+
+/**
+ * Resolves surface colors for the highlighted code block from BB's live VS Code code theme.
+ */
+export function codeSurfaceColorsFromCodeTheme(codeTheme: CodeThemeStateLike): CodeSurfaceColors {
+  const theme = codeTheme.theme;
+  const isLight = (theme?.type ?? codeTheme.mode) === "light";
+  const c = theme?.colors ?? {};
+  const background =
+    pickOpaqueColor(c["editor.background"], theme?.bg) ?? (isLight ? "#ffffff" : "#111111");
+  const foreground =
+    pickOpaqueColor(c["editor.foreground"], theme?.fg) ?? (isLight ? "#111111" : "#eeeeee");
+  const lineNumberForeground = pickOpaqueColor(c["editorLineNumber.foreground"]);
+  return {
+    background,
+    foreground,
+    ...(lineNumberForeground !== undefined ? { lineNumberForeground } : {}),
+  };
 }

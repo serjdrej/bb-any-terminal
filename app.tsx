@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import {
   definePluginApp,
   experimental_copyToClipboard,
@@ -16,6 +25,7 @@ import "./app.css";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { SHELL_LANGUAGES, commandFromFence } from "@/lib/command";
+import { highlightShellCode, tokenFontStyleCss } from "@/lib/highlight";
 import {
   MAX_ROWS,
   MIN_ROWS,
@@ -302,7 +312,87 @@ function useInlineTerminal(
 
 const headerButtonClass = "h-6 gap-1 px-2 text-xs";
 
-function ShellFence({ code, language, status, index, message, Original }: ExperimentalCodeFenceRendererProps) {
+function HighlightedCode({
+  code,
+  language,
+  status,
+  codeTheme,
+  showLineNumbers,
+  wrap,
+}: {
+  code: string;
+  language: string;
+  status: ExperimentalCodeFenceRendererProps["status"];
+  codeTheme: CodeThemeStateLike;
+  showLineNumbers: boolean;
+  wrap: boolean;
+}) {
+  const deferredCode = useDeferredValue(code);
+  const displaySource = status === "streaming" && code.length > 2000 ? deferredCode : code;
+  const highlighted = useMemo(
+    () => highlightShellCode(displaySource, language, codeTheme),
+    [displaySource, language, codeTheme],
+  );
+  const gutterChars = Math.max(2, String(highlighted.lines.length).length);
+  const surfaceStyle = useMemo(
+    () =>
+      ({
+        backgroundColor: highlighted.background,
+        color: highlighted.foreground,
+        "--at-gutter-width": `${gutterChars}ch`,
+        ...(highlighted.lineNumberForeground !== undefined
+          ? { "--at-line-number-color": highlighted.lineNumberForeground }
+          : {}),
+      }) as CSSProperties,
+    [highlighted.background, highlighted.foreground, highlighted.lineNumberForeground, gutterChars],
+  );
+
+  return (
+    <div
+      className="any-terminal-code-scroll"
+      data-wrap={wrap ? "true" : "false"}
+      data-line-numbers={showLineNumbers ? "true" : "false"}
+      style={surfaceStyle}
+    >
+      <pre className="any-terminal-pre">
+        <code className="any-terminal-code-body">
+          {highlighted.lines.map((tokens, lineIndex) => (
+            <span
+              key={lineIndex}
+              className="any-terminal-line"
+              data-line={showLineNumbers ? lineIndex + 1 : undefined}
+            >
+              <span className="any-terminal-line-code">
+                {tokens.length === 0
+                  ? "\n"
+                  : tokens.map((token, tokenIndex) => {
+                      const fontCss = tokenFontStyleCss(token.fontStyle);
+                      const style: CSSProperties | undefined =
+                        token.color !== undefined || fontCss !== undefined || token.muted === true
+                          ? {
+                              ...(token.color !== undefined ? { color: token.color } : {}),
+                              ...fontCss,
+                              ...(token.muted === true ? { opacity: 0.55 } : {}),
+                            }
+                          : undefined;
+                      return style !== undefined ? (
+                        <span key={tokenIndex} style={style}>
+                          {token.content}
+                        </span>
+                      ) : (
+                        token.content
+                      );
+                    })}
+              </span>
+            </span>
+          ))}
+        </code>
+      </pre>
+    </div>
+  );
+}
+
+function ShellFence({ code, language, status, index, message }: ExperimentalCodeFenceRendererProps) {
   const sdk = useSdk();
   const pluginId = experimental_usePluginId();
   const navigate = useBbNavigate();
@@ -310,6 +400,8 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
   const codeTheme = experimental_useCodeTheme();
   const cardRef = useRef<HTMLDivElement | null>(null);
   const autoSend = settings.values === undefined ? undefined : settings.values.autoSendResult !== false;
+  const showLineNumbers = settings.values?.showLineNumbers !== false;
+  const [wrap, setWrap] = useState(false);
   const command = commandFromFence(code, language);
   const ready = status === "closed" && command !== "";
   const fenceKey = ready
@@ -401,6 +493,16 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
           <Button
             size="sm"
             variant="ghost"
+            className="h-6 w-6 px-0 text-muted-foreground"
+            aria-label={wrap ? "Disable line wrap" : "Wrap lines"}
+            aria-pressed={wrap}
+            onClick={() => setWrap((prev) => !prev)}
+          >
+            <Icon name="TextWrap" className="size-3.5" />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
             className={headerButtonClass}
             aria-label="Copy code"
             onClick={handleCopy}
@@ -411,9 +513,14 @@ function ShellFence({ code, language, status, index, message, Original }: Experi
         </div>
       </div>
 
-      <div className="any-terminal-code">
-        <Original />
-      </div>
+      <HighlightedCode
+        code={code}
+        language={language}
+        status={status}
+        codeTheme={codeTheme}
+        showLineNumbers={showLineNumbers}
+        wrap={wrap}
+      />
 
       {term.notice !== null ? (
         <div className="border-t border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">

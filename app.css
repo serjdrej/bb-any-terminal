@@ -1,20 +1,62 @@
-.any-terminal-code > * {
-  margin-top: 0 !important;
-  margin-bottom: 0 !important;
-  border: 0 !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
+.any-terminal-code-scroll {
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
-/*
- * Keep <Original />'s native syntax highlighting and non-copy controls (e.g. expand/wrap),
- * while hiding its duplicate header bar above <pre> and its duplicate Copy button.
- * Container rules only hide a bar when it contains no non-Copy buttons.
- */
-.any-terminal-code:has(pre) > :not(pre) > :first-child:not(pre):not(:has(pre)):not(:has(button:not([aria-label*="copy" i]):not([title*="copy" i]))),
-.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)):has(button[aria-label*="copy" i]):not(:has(button:not([aria-label*="copy" i]):not([title*="copy" i]))),
-.any-terminal-code:has(pre) > :not(pre) > :not(pre):not(:has(pre)):has(button[title*="copy" i]):not(:has(button:not([aria-label*="copy" i]):not([title*="copy" i]))),
-.any-terminal-code:has(pre) button[aria-label*="copy" i],
-.any-terminal-code:has(pre) button[title*="copy" i] {
-  display: none !important;
+.any-terminal-pre {
+  margin: 0;
+  padding: 0.625rem 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  tab-size: 2;
+  background: transparent;
+}
+
+.any-terminal-code-body {
+  display: block;
+  min-width: 100%;
+  width: max-content;
+}
+
+.any-terminal-code-scroll[data-wrap="true"] .any-terminal-code-body {
+  width: 100%;
+}
+
+.any-terminal-line {
+  display: block;
+  padding: 0 0.875rem;
+}
+
+.any-terminal-line:hover {
+  background-color: color-mix(in srgb, currentColor 5%, transparent);
+}
+
+.any-terminal-line[data-line] {
+  display: grid;
+  grid-template-columns: var(--at-gutter-width, 2ch) minmax(0, 1fr);
+  column-gap: 1rem;
+  padding-left: 0.75rem;
+  padding-right: 0.875rem;
+}
+
+.any-terminal-line[data-line]::before {
+  content: attr(data-line);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--at-line-number-color, color-mix(in srgb, currentColor 42%, transparent));
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
+
+.any-terminal-line-code {
+  display: block;
+  min-width: 0;
+  white-space: pre;
+}
+
+.any-terminal-code-scroll[data-wrap="true"] .any-terminal-line-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

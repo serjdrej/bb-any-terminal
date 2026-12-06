@@ -2,7 +2,7 @@ Execute commands suggested in assistant replies without leaving the thread, acro
 
 ## What you get
 
-- **Inline block controls:** adds **Run** / **Run again**, **Panel** (while running), and **Copy** in the header of fenced blocks tagged `pwsh`, `powershell`, `ps1`, `bash`, `sh`, `shell`, `zsh`, `console`, `shell-session`, and `terminal`.
+- **Inline block controls & highlighting:** renders `pwsh`, `powershell`, `ps1`, `bash`, `sh`, `shell`, `zsh`, `console`, `shell-session`, and `terminal` fences with TextMate syntax highlighting matching BB's live code theme, non-selectable line numbers (toggleable via `showLineNumbers`), and **Run** / **Run again**, **Panel** (while running), **Wrap lines**, and **Copy** in one header.
 - **Automatic host shell selection:** launches `pwsh.exe` (PowerShell 7) on Windows with automatic fallback to `powershell.exe` (Windows PowerShell 5.1), or interactive `zsh`, `bash`, or `/bin/sh` on macOS and Linux — with `$PROFILE` or shell rc files loaded.
 - **Persistent interactive terminal:** opens an xterm.js session inside the code block in the thread's workspace, matching BB's active code theme and ANSI palette. Answer prompts, send `Ctrl-C`, switch to the side terminal panel via **Panel**, and run follow-ups with `cd`, virtualenvs, aliases, and variables kept intact.
 - **Hidden agent handoff:** sends the command, exit code, and output back to the agent as `agent-only` context once the block finishes (toggleable via `autoSendResult`).

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { xtermThemeFromCodeTheme } from "./theme.ts";
+import { codeSurfaceColorsFromCodeTheme, xtermThemeFromCodeTheme } from "./theme.ts";
 
 test("xtermThemeFromCodeTheme maps VS Code terminal colors and 16-color ANSI palette", () => {
   const theme = xtermThemeFromCodeTheme({
@@ -43,4 +43,36 @@ test("xtermThemeFromCodeTheme ignores transparent terminal.background and falls 
   assert.equal(theme.foreground, "#24292e");
   assert.equal(theme.cursor, "#24292e");
   assert.equal(theme.blue, "#0366d6");
+});
+
+test("codeSurfaceColorsFromCodeTheme resolves editor background, foreground, line numbers, and fallbacks", () => {
+  const dark = codeSurfaceColorsFromCodeTheme({
+    mode: "dark",
+    name: "pierre-dark",
+    theme: {
+      name: "pierre-dark",
+      type: "dark",
+      fg: "#fafafa",
+      bg: "#0a0a0a",
+      colors: {
+        "editor.background": "#00000000",
+        "editorLineNumber.foreground": "#666666",
+      },
+    },
+  });
+  assert.deepEqual(dark, {
+    background: "#0a0a0a",
+    foreground: "#fafafa",
+    lineNumberForeground: "#666666",
+  });
+
+  const pendingLight = codeSurfaceColorsFromCodeTheme({
+    mode: "light",
+    name: "pierre-light",
+    theme: null,
+  });
+  assert.deepEqual(pendingLight, {
+    background: "#ffffff",
+    foreground: "#111111",
+  });
 });
